@@ -8,7 +8,8 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const DETECT_W = 480;          // šířka (delší strana) snímku pro detekci
 const DETECT_MS = 45;          // min. perioda detekce (další snímek hned po dokončení)
 const STABLE_FRAMES = 3;       // kolik klidných snímků před odpočtem
-const MOVE_TOL = 0.022;        // max. odchylka rohu od vyhlazeného rámečku (podíl rozměru)
+const MOVE_TOL = 0.035;        // max. odchylka rohu od vyhlazeného rámečku (podíl rozměru) – tolerantní k třesu ruky
+const SHAKE_MAX = 3;           // kolik neklidných snímků za sebou se toleruje, než se odpočet zruší
 const COUNT_MS = 900;          // délka odpočtu 2 → 1
 const GRACE = 3;               // kolik snímků bez detekce se toleruje (výpadek ≠ ztráta)
 const ORIG_MAX = 3000;         // max. rozměr uloženého originálu
@@ -225,7 +226,7 @@ function findQuad(rgba, hint) {
     cv.findContours(src, cs, hi, mode, cv.CHAIN_APPROX_SIMPLE);
     for (let i = 0; i < cs.size(); i++) {
       const c = cs.get(i);
-      if (cv.contourArea(c) > A * 0.08) { const q = contourToQuad(c); if (q) cands.push(orderPts(q)); }
+      if (cv.contourArea(c) > A * 0.03) { const q = contourToQuad(c); if (q) cands.push(orderPts(q)); }
       c.delete();
     }
     cs.delete(); hi.delete();
@@ -325,7 +326,7 @@ function refineQuad(o, ed, W, H, tolF = 0.015) {
 }
 function scoreQuad(o, ed, gd, W, H) {
   const area = polyArea(o) / (W * H);
-  if (area < 0.08 || area > 0.97 || !goodAngles(o)) return 0;
+  if (area < 0.03 || area > 0.97 || !goodAngles(o)) return 0;
   const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
   const s1 = (d(o[0], o[1]) + d(o[3], o[2])) / 2, s2 = (d(o[0], o[3]) + d(o[1], o[2])) / 2;
   if (Math.max(s1, s2) / Math.max(1, Math.min(s1, s2)) > 3.2) return 0;
@@ -421,7 +422,8 @@ function textBlocks(source, sw, sh, L = 1000, dbg = null) {
     let split = false;
     for (let i = 0; i < contours.size(); i++) {
       const ct = contours.get(i), r = cv.boundingRect(ct); ct.delete();
-      if (r.width < W * 0.45 || r.height < H * 0.15) continue;
+      // široký blok = možná dvoustrana (i malá, když je kniha daleko): zkusit najít hřbet
+      if (r.height < H * 0.08 || (r.width < W * 0.45 && r.width < r.height * 0.95)) continue;
       const prof = new Float32Array(r.width), md0 = mask.data;
       for (let y = r.y; y < r.y + r.height; y += 2) for (let x = 0; x < r.width; x++) if (md0[y * W + r.x + x]) prof[x]++;
       const w = Math.max(3, Math.round(LL / 150)), mn = prof.map((_, x) => { let m = Infinity; for (let j = -w; j <= w; j++) { const t = prof[x + j]; if (t !== undefined && t < m) m = t; } return m; });
@@ -439,7 +441,7 @@ function textBlocks(source, sw, sh, L = 1000, dbg = null) {
     const md = mask.data, cand = [];
     for (let i = 0; i < contours.size(); i++) {
       const ct = contours.get(i), r = cv.boundingRect(ct), a = cv.contourArea(ct);
-      if (a > N * 0.04) {
+      if (a > N * 0.02) {
         const m = LL * 0.008, cut = r.x <= m || r.y <= m || r.x + r.width >= W - m || r.y + r.height >= H - m;
         const hull = new cv.Mat(); cv.convexHull(ct, hull); const sol = a / Math.max(1, cv.contourArea(hull)); hull.delete();
         cand.push({ i, r, a, cut, sol });
@@ -768,18 +770,31 @@ function handleDetection(raw, th, fp, motion = null) {
   }
   const move = S.smooth ? quadMove(raw, S.smooth) : 1;
   S.prevRaw = raw;
-  S.smooth = S.smooth && move < 0.08 ? S.smooth.map((p, i) => [p[0] * .5 + raw[i][0] * .5, p[1] * .5 + raw[i][1] * .5]) : raw;
+  // silnější vyhlazení: rámeček se s třesem ruky necuká
+  S.smooth = S.smooth && move < 0.12 ? S.smooth.map((p, i) => [p[0] * .65 + raw[i][0] * .35, p[1] * .65 + raw[i][1] * .35]) : raw;
   S.quad = S.smooth;
   drawQuad(S.smooth);
 
   if (!S.auto) { status('Ruční režim — stiskni spoušť'); return; }
   if (!S.armed) { status('Otoč stránku nebo vlož další dokument'); return; }
   const area = polyArea(raw);
-  if (!S.fmt && area < (S.book ? 0.05 : 0.22)) { S.stable = 0; cancelCount(); status('Přibliž telefon k dokumentu'); return; }
+  if (!S.fmt && area < (S.book ? 0.025 : 0.045)) { S.stable = 0; cancelCount(); status('Přibliž telefon k dokumentu'); return; }
 
-  const still = motion != null ? motion < (S.counting ? 0.08 : 0.02) : move < (S.counting ? MOVE_TOL * 1.6 : MOVE_TOL);
-  if (still) S.stable++;
-  else { S.stable = 0; cancelCount(); }
+  // klid: malý třes ruky nevadí; krátké cuknutí jen ubere, až větší / delší pohyb zruší odpočet
+  let still = motion != null ? motion < (S.counting ? 0.16 : 0.06) : move < (S.counting ? MOVE_TOL * 1.8 : MOVE_TOL);
+  // posun za ~0,4 s: třes ruky kmitá kolem jednoho místa, přejíždění telefonem stránku opravdu posune
+  const now = performance.now();
+  S.qhist = (S.qhist || []).filter(h => now - h.t < 700); S.qhist.push({ t: now, q: raw });
+  const old = S.qhist.find(h => now - h.t >= 350);
+  const drift = old ? quadMove(raw, old.q) : 0;
+  if (motion == null && drift > (S.counting ? 0.05 : 0.03)) still = false;
+  const jolt = motion != null ? motion > 0.35 : move > 0.14 || drift > 0.09;
+  if (still) { S.stable++; S.shake = 0; }
+  else {
+    S.shake = (S.shake || 0) + 1;
+    if (jolt || S.shake > SHAKE_MAX) { S.stable = 0; S.shake = 0; cancelCount(); }
+    else if (!S.counting) S.stable = Math.max(0, S.stable - 1);
+  }
 
   // stejná stránka jako už vyfocená → čekat na otočení listu
   const dup = fp ? isDuplicate(fp) : (S.doc.pages.length > 0 && S.stable >= STABLE_FRAMES - 1 && S.dup);
@@ -857,7 +872,13 @@ async function capture(manual) {
     if (!S.fmt && !S.book && S.quad && (!q || quadMove(q, S.quad) > 0.05)) q = S.quad;
     // kniha: bloky textu znovu a přesněji na plném snímku, jinak ty z náhledu
     let blocks = null;
-    if (S.book && S.cvReady) { blocks = bookBlocks(c, c.width, c.height, 1100); if (!blocks.length) blocks = S.blocks ? S.blocks.map(devQ) : null; }
+    if (S.book && S.cvReady) {
+      // přesné bloky z plného rozlišení – ale jen když souhlasí s tím, co bylo vidět na obrazovce (počet stránek)
+      blocks = bookBlocks(c, c.width, c.height, 1100);
+      const live = S.blocks ? S.blocks.map(devQ) : null;
+      if (live && blocks.length !== live.length) blocks = live;
+      if (!blocks.length) blocks = live;
+    }
     if (!q) q = [[.04, .04], [.96, .04], [.96, .96], [.04, .96]];
 
     S.refThumb = (() => { const id = detCtx.getImageData(0, 0, detCanvas.width, detCanvas.height); return thumbOf(id.data, id.width, id.height); })();
