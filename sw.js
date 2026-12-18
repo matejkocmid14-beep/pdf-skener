@@ -1,5 +1,5 @@
 // Offline cache: aplikace + knihovny (OpenCV ~10 MB se stáhne jen jednou)
-const CACHE = 'skener-v5';
+const CACHE = 'skener-v6';
 const APP = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-180.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(APP)).then(() => self.skipWaiting()));
@@ -17,7 +17,7 @@ self.addEventListener('fetch', e => {
       return res;
     })));
   } else if (u.origin === location.origin) {   // vlastní soubory: síť, při výpadku cache
-    e.respondWith(fetch(e.request).then(res => {
+    e.respondWith(fetch(e.request, { cache: 'no-cache' }).then(res => {
       const cl = res.clone(); caches.open(CACHE).then(c => c.put(e.request, cl)); return res;
     }).catch(() => caches.match(e.request, { ignoreSearch: true })));
   }
