@@ -19,12 +19,15 @@
 <!-- ===== Kamera ===== -->
 <section id="cam" class="screen active">
   <video id="video" playsinline muted autoplay></video>
-  <svg id="overlay" preserveAspectRatio="none"><polygon id="quad" points=""/><g id="corners"></g></svg>
+  <svg id="overlay" preserveAspectRatio="none"><polygon id="quad" points=""/><line id="gutter" x1="0" y1="0" x2="0" y2="0"/><g id="corners"></g></svg>
   <div id="flashFx"></div>
 
   <header class="top">
     <button id="btnFlash" class="icon" aria-label="Blesk"><span id="flashIcon"></span><small id="flashLbl">Auto</small></button>
-    <button id="btnAuto" class="pill on" aria-label="Automatické focení">Auto</button>
+    <div class="pills">
+      <button id="btnAuto" class="pill on" aria-label="Automatické focení">Auto</button>
+      <button id="btnBook" class="pill" aria-label="Režim kniha: dvoustrana na dvě stránky"><svg viewBox="0 0 24 24"><path d="M12 6c-2-1.5-5-2-8-2v14c3 0 6 .5 8 2 2-1.5 5-2 8-2V4c-3 0-6 .5-8 2zM12 6v14"/></svg>Kniha</button>
+    </div>
     <button id="btnGrid" class="icon" aria-label="Mřížka"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM9.3 4v16M14.7 4v16M4 9.3h16M4 14.7h16"/></svg></button>
   </header>
   <div id="grid"></div>
