@@ -324,7 +324,21 @@ function scoreQuad(o, ed, gd, W, H) {
   const contrast = inN && outN ? (inS / inN - outS / outN) / 255 : 0;
   const oobFrac = oob / tot;
   if (edgeFrac < 0.5 || minSide < 0.25) return 0;            // strany musí opravdu ležet na hranách
-  return edgeFrac ** 2 * (0.5 + minSide) * (1 + 2.5 * Math.max(-0.15, contrast)) *
+  // uvnitř má být jen papír: na obraze bez textu je stránka souvisle světlá,
+  // tmavé místo uvnitř rámečku = zabraný kus okolí (stůl, černá podložka)
+  const vals = [];
+  for (let j = 0; j < 12; j++) for (let i = 0; i < 12; i++) {
+    const u = 0.05 + 0.9 * i / 11, v = 0.05 + 0.9 * j / 11;
+    const tx = o[0][0] + (o[1][0] - o[0][0]) * u, ty = o[0][1] + (o[1][1] - o[0][1]) * u;
+    const bx = o[3][0] + (o[2][0] - o[3][0]) * u, by = o[3][1] + (o[2][1] - o[3][1]) * u;
+    const x = Math.round(tx + (bx - tx) * v), y = Math.round(ty + (by - ty) * v);
+    if (x >= 0 && y >= 0 && x < W && y < H) vals.push(gd[y * W + x]);
+  }
+  vals.sort((a, b) => a - b);
+  const ref = vals[Math.floor(vals.length * 0.8)] || 1;
+  const darkFrac = vals.filter(v => v < ref * 0.6).length / (vals.length || 1);
+  if (darkFrac > 0.3) return 0;
+  return (1 - darkFrac) ** 3 * edgeFrac ** 2 * (0.5 + minSide) * (1 + 2.5 * Math.max(-0.15, contrast)) *
          Math.sqrt(area) * (1 - 0.7 * oobFrac) * (0.6 + 0.4 * par);
 }
 /* Detekce na libovolném plátně / obrázku → normalizované rohy (0..1) */
@@ -348,6 +362,65 @@ function thumbOf(img, w, h) {
 }
 const thumbDiff = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += Math.abs(a[i] - b[i]); return s / a.length; };
 const quadMove = (a, b) => Math.max(...a.map((p, i) => Math.hypot(p[0] - b[i][0], p[1] - b[i][1])));
+/* ---------- otisk stránky: pozná už naskenovanou stránku ----------
+   Stránku vyrovná do malého obrázku 60×80, odstraní osvětlení (stín, blesk)
+   a nechá jen rozložení textu. Dvě fotky téže stránky mají vysokou korelaci,
+   jiná stránka (i se stejným řádkováním) nízkou. */
+const FPW = 60, FPH = 80, DUP_T = 0.45;
+function fingerprint(rgba, quad) {
+  const W = rgba.cols, H = rgba.rows, k = 3;
+  const s = cv.matFromArray(4, 1, cv.CV_32FC2, quad.flatMap(([x, y]) => [x * W, y * H]));
+  const t = cv.matFromArray(4, 1, cv.CV_32FC2, [0, 0, FPW * k, 0, FPW * k, FPH * k, 0, FPH * k]);
+  const M = cv.getPerspectiveTransform(s, t), w = new cv.Mat(), g = new cv.Mat(), sm = new cv.Mat(), bg = new cv.Mat();
+  try {
+    cv.warpPerspective(rgba, w, M, new cv.Size(FPW * k, FPH * k), cv.INTER_LINEAR, cv.BORDER_REPLICATE);
+    cv.cvtColor(w, g, cv.COLOR_RGBA2GRAY);
+    cv.resize(g, sm, new cv.Size(FPW, FPH), 0, 0, cv.INTER_AREA);
+    cv.GaussianBlur(sm, bg, new cv.Size(0, 0), 6);          // osvětlení = velmi rozmazaný obraz
+    const a = sm.data, b = bg.data, out = new Float32Array(FPW * FPH);
+    let mean = 0;
+    for (let i = 0; i < out.length; i++) { out[i] = a[i] - b[i]; mean += out[i]; }
+    mean /= out.length;
+    let n = 0; for (let i = 0; i < out.length; i++) { out[i] -= mean; n += out[i] * out[i]; }
+    n = Math.sqrt(n) || 1; for (let i = 0; i < out.length; i++) out[i] /= n;
+    return out;
+  } finally { [s, t, M, w, g, sm, bg].forEach(m => m.delete()); }
+}
+/* normalizovaná korelace s tolerancí posunu ±2 px */
+function fpSim(a, b) {
+  let best = -1;
+  for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+    let sab = 0, saa = 0, sbb = 0;
+    for (let y = Math.max(0, -dy); y < Math.min(FPH, FPH - dy); y++) {
+      const ro = y * FPW, rb = (y + dy) * FPW;
+      for (let x = Math.max(0, -dx); x < Math.min(FPW, FPW - dx); x++) {
+        const va = a[ro + x], vb = b[rb + x + dx];
+        sab += va * vb; saa += va * va; sbb += vb * vb;
+      }
+    }
+    const c = sab / (Math.sqrt(saa * sbb) || 1);
+    if (c > best) best = c;
+  }
+  return best;
+}
+/* je tahle stránka už v dokumentu? (porovná s posledními 30 stránkami) */
+function fpFromCanvas(c, quad) {
+  const sc = Math.min(1, 640 / Math.max(c.width, c.height));
+  const t = document.createElement('canvas'); t.width = Math.round(c.width * sc); t.height = Math.round(c.height * sc);
+  t.getContext('2d').drawImage(c, 0, 0, t.width, t.height);
+  const m = cv.imread(t); try { return fingerprint(m, quad); } finally { m.delete(); }
+}
+function isDuplicate(fp) {
+  if (!fp) return false;
+  const pages = S.doc.pages;
+  for (let i = pages.length - 1, n = 0; i >= 0 && n < 30; i--, n++) {
+    if (i === S.retakeIdx) continue;
+    const pf = pages[i].fp;
+    if (pf && pf.length === fp.length && fpSim(fp, pf) > DUP_T) return true;
+  }
+  return false;
+}
+
 
 function runLoop() {
   clearTimeout(S.loop);
@@ -368,13 +441,19 @@ function detectTick() {
   detCtx.drawImage(v, 0, 0, detCanvas.width, detCanvas.height);
   const id = detCtx.getImageData(0, 0, detCanvas.width, detCanvas.height);
   const m = cv.matFromImageData(id);
-  let q; try { q = findQuad(m, S.smooth); } finally { m.delete(); }
+  let q, fp = null;
+  try {
+    q = findQuad(m, S.smooth);
+    // otisk jen když je co porovnávat a blíží se focení
+    if (q && S.doc.pages.length && S.stable >= STABLE_FRAMES - 2)
+      fp = fingerprint(m, q.map(([x, y]) => [x / detCanvas.width, y / detCanvas.height]));
+  } finally { m.delete(); }
   const th = thumbOf(id.data, id.width, id.height);
   const raw = q && q.map(([x, y]) => [x / detCanvas.width, y / detCanvas.height]);
-  handleDetection(raw, th);
+  handleDetection(raw, th, fp);
 }
 
-function handleDetection(raw, th) {
+function handleDetection(raw, th, fp) {
   // re-arm po vyfocení: stránka se změnila / zmizela / pohnula
   S.lost = raw ? 0 : S.lost + 1;
   if (!S.armed) {
@@ -403,6 +482,12 @@ function handleDetection(raw, th) {
 
   if (move < (S.counting ? MOVE_TOL * 1.6 : MOVE_TOL)) S.stable++;
   else { S.stable = 0; cancelCount(); }
+
+  // stejná stránka jako už vyfocená → čekat na otočení listu
+  const dup = fp ? isDuplicate(fp) : (S.doc.pages.length > 0 && S.stable >= STABLE_FRAMES - 1 && S.dup);
+  if (fp) S.dup = dup;
+  $('quad').classList.toggle('dup', !!dup);
+  if (dup) { cancelCount(); status('Tahle stránka už je naskenovaná — otoč list'); return; }
 
   if (S.counting) {
     const el = performance.now() - S.countT0;
@@ -472,7 +557,7 @@ async function capture(manual) {
     S.refQuad = S.quad; S.armed = false; S.stable = 0; S.lost = 0;
 
     const blob = await canvasBlob(c, .9);
-    await addPage(blob, c.width, c.height, q);
+    await addPage(blob, c.width, c.height, q, S.cvReady ? fpFromCanvas(c, q) : null);
     if (S.retakeIdx >= 0) { S.retakeIdx = -1; show('pages'); renderPages(); }
   } catch (e) {
     console.error(e); toast('Focení se nepovedlo: ' + e.message);
@@ -557,8 +642,8 @@ async function renderPage(page) {
   const c = await renderTo(document.createElement('canvas'), page);
   page.out = await canvasBlob(c, .88); page.ow = c.width; page.oh = c.height;
 }
-async function addPage(blob, w, h, quad) {
-  const page = { id: Date.now() + Math.random().toString(36).slice(2, 6), orig: blob, w, h, quad, filter: 'auto', rot: 0 };
+async function addPage(blob, w, h, quad, fp = null) {
+  const page = { id: Date.now() + Math.random().toString(36).slice(2, 6), orig: blob, w, h, quad, filter: 'auto', rot: 0, fp };
   await renderPage(page);
   if (!S.doc.name) S.doc.name = defaultName();
   if (S.retakeIdx >= 0 && S.doc.pages[S.retakeIdx]) S.doc.pages.splice(S.retakeIdx, 1, page);
@@ -584,7 +669,7 @@ async function importFiles(files) {
       const c = document.createElement('canvas'); c.width = Math.round(bmp.width * sc); c.height = Math.round(bmp.height * sc);
       c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height); bmp.close?.();
       const q = detectOn(c, c.width, c.height) || [[0, 0], [1, 0], [1, 1], [0, 1]];
-      await addPage(await canvasBlob(c, .9), c.width, c.height, q);
+      await addPage(await canvasBlob(c, .9), c.width, c.height, q, fpFromCanvas(c, q));
     }
   } catch (e) { console.error(e); toast('Obrázek se nepodařilo načíst'); }
   busy(null);
@@ -659,6 +744,9 @@ $('editDone').onclick = async () => {
   const p = S.doc.pages[S.editIdx];
   setCropMode(false);
   busy('Ukládám…');
+  if (JSON.stringify(p.quad) !== JSON.stringify(S.edit.quad)) {
+    try { const im = await loadImg(p.orig), c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight; c.getContext('2d').drawImage(im, 0, 0); p.fp = fpFromCanvas(c, S.edit.quad); } catch {}
+  }
   Object.assign(p, { quad: S.edit.quad, filter: S.edit.filter, rot: S.edit.rot });
   await renderPage(p); save(); updateCamThumb();
   busy(null); show('pages'); renderPages();
@@ -903,6 +991,6 @@ document.addEventListener('visibilitychange', () => {
   startCamera();
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   // test hook pro vývoj
-  window.__scanner = { S, findQuad, detectOn, importFiles, renderPages, show };
+  window.__scanner = { S, findQuad, detectOn, importFiles, renderPages, show, fingerprint, fpSim, fpFromCanvas };
 })();
 }
