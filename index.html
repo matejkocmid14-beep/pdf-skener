@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Skener PDF</title>
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Skener">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+
+<!-- ===== Kamera ===== -->
+<section id="cam" class="screen active">
+  <video id="video" playsinline muted autoplay></video>
+  <svg id="overlay" preserveAspectRatio="none"><polygon id="quad" points=""/></svg>
+  <div id="flashFx"></div>
+
+  <header class="top">
+    <button id="btnFlash" class="icon" aria-label="Blesk"><span id="flashIcon"></span><small id="flashLbl">Auto</small></button>
+    <button id="btnAuto" class="pill on" aria-label="Automatické focení">Auto</button>
+    <button id="btnGrid" class="icon" aria-label="Mřížka"><svg viewBox="0 0 24 24"><path d="M4 4h16v16H4zM9.3 4v16M14.7 4v16M4 9.3h16M4 14.7h16"/></svg></button>
+  </header>
+  <div id="grid"></div>
+
+  <div id="status">Spouštím kameru…</div>
+
+  <footer class="bottom">
+    <label class="icon round" aria-label="Z galerie">
+      <svg viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><circle cx="9" cy="10" r="1.8"/><path d="M4 17l5-5 4 4 3-3 4 4"/></svg>
+      <input id="fileIn" type="file" accept="image/*" multiple hidden>
+    </label>
+    <button id="shutter" aria-label="Vyfotit"><span id="count"></span><svg id="ring" viewBox="0 0 80 80"><circle cx="40" cy="40" r="36"/></svg></button>
+    <button id="btnPages" class="thumb" aria-label="Naskenované stránky"><img id="lastThumb" alt=""><b id="pageCount">0</b></button>
+  </footer>
+</section>
+
+<!-- ===== Přehled stránek ===== -->
+<section id="pages" class="screen">
+  <header class="bar">
+    <button id="pagesBack" class="txt">‹ Kamera</button>
+    <h1>Dokument</h1>
+    <button id="btnPdf" class="primary">PDF</button>
+  </header>
+  <input id="docName" class="docname" aria-label="Název dokumentu">
+  <div id="pageList"></div>
+  <p id="emptyMsg" class="empty">Zatím žádné stránky. Namiř kameru na dokument.</p>
+  <footer class="bar bottombar">
+    <button id="btnClear" class="txt danger">Smazat vše</button>
+    <button id="btnAddMore" class="txt">+ Skenovat další</button>
+  </footer>
+</section>
+
+<!-- ===== Úprava stránky ===== -->
+<section id="edit" class="screen">
+  <header class="bar">
+    <button id="editBack" class="txt">‹ Zpět</button>
+    <h1 id="editTitle">Stránka</h1>
+    <button id="editDone" class="primary">Hotovo</button>
+  </header>
+  <div id="stage">
+    <canvas id="editCanvas"></canvas>
+    <div id="cropLayer" hidden>
+      <svg id="cropSvg"><polygon id="cropPoly"/></svg>
+    </div>
+  </div>
+  <div id="filters"></div>
+  <footer class="tools">
+    <button data-tool="crop"><svg viewBox="0 0 24 24"><path d="M6 2v16h16M2 6h16v16"/></svg>Ořez</button>
+    <button data-tool="rotate"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5"/></svg>Otočit</button>
+    <button data-tool="retake"><svg viewBox="0 0 24 24"><circle cx="12" cy="13" r="4"/><path d="M4 7h4l2-3h4l2 3h4v13H4z"/></svg>Znovu</button>
+    <button data-tool="delete" class="danger"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/></svg>Smazat</button>
+  </footer>
+</section>
+
+<!-- ===== Dialog / toast ===== -->
+<div id="toast"></div>
+<div id="dialog" hidden><div class="box"><p id="dlgText"></p><div class="row"><button id="dlgNo" class="txt">Zrušit</button><button id="dlgYes" class="primary">OK</button></div></div></div>
+<div id="busy" hidden><div class="spin"></div><p id="busyText">Načítám…</p></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+<script async src="https://cdn.jsdelivr.net/npm/@techstark/opencv-js@4.10.0-release.1/dist/opencv.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
