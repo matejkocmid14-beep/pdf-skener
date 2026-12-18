@@ -850,7 +850,7 @@ async function capture(manual) {
     c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
     if (useFlash && S.flash === 'auto') setTorch(false);
     const fx = $('flashFx'); fx.style.opacity = .85; setTimeout(() => fx.style.opacity = 0, 120);
-    navigator.vibrate?.(35);
+    haptic();
 
     // přesná detekce na plném snímku, jinak poslední z náhledu, jinak celý snímek
     let q = S.fmt || S.book ? (S.fmt ? fixedQuad() : null) || S.quad : S.cvReady ? detectOn(c, c.width, c.height, S.quad) : null;
@@ -865,7 +865,9 @@ async function capture(manual) {
 
     const blob = await canvasBlob(c, .9);
     S.shotSize = S.fmt || null;
+    const n0 = S.doc.pages.length;
     try { await storeShot(c, blob, devQ(q), blocks); } finally { S.shotSize = null; }
+    if (S.retakeIdx < 0) S.doc.pages.slice(n0).forEach((p, i) => setTimeout(() => flyToThumb(p), i * 160));
     if (S.retakeIdx >= 0) { S.retakeIdx = -1; show('pages'); renderPages(); }
   } catch (e) {
     console.error(e); toast('Focení se nepovedlo: ' + e.message);
@@ -985,6 +987,46 @@ async function importFiles(files) {
   busy(null);
 }
 
+/* ---------- zpětná vazba po vyfocení ---------- */
+/* jemné zavibrování: Android = Vibration API; iPhone (Safari 18+) = haptika přepínače */
+let hapticEl = null;
+function haptic() {
+  if (navigator.vibrate) { try { navigator.vibrate(18); } catch {} return; }
+  try {
+    if (!hapticEl) {
+      hapticEl = document.createElement('label'); hapticEl.ariaHidden = 'true';
+      hapticEl.style.cssText = 'position:fixed;left:-99px;top:-99px;opacity:0;pointer-events:none';
+      const inp = document.createElement('input'); inp.type = 'checkbox'; inp.setAttribute('switch', '');
+      hapticEl.appendChild(inp); document.body.appendChild(hapticEl);
+    }
+    hapticEl.click();
+  } catch {}
+}
+/* oříznutá stránka se na chvíli ukáže uprostřed a zmenšující se a průhlednějící odletí do náhledu vpravo dole */
+function flyToThumb(page) {
+  const cam = $('cam'); if (!cam.classList.contains('active') || !page.out) return;
+  const C = rectOf(cam), T = rectOf($('btnPages').querySelector('img').src ? $('lastThumb') : $('btnPages'));
+  const ar = page.ow / page.oh || 0.72;
+  let w = C.width * 0.62, h = w / ar;
+  if (h > C.height * 0.52) { h = C.height * 0.52; w = h * ar; }
+  const x0 = (C.width - w) / 2, y0 = (C.height - h) / 2 - C.height * 0.03;
+  const im = document.createElement('img'); im.className = 'fly'; im.src = urlOf(page.out);
+  Object.assign(im.style, { left: x0 + 'px', top: y0 + 'px', width: w + 'px', height: h + 'px' });
+  cam.appendChild(im);
+  const sx = (T.left - C.left) - x0, sy = (T.top - C.top) - y0, k = Math.min(T.width / w, T.height / h);
+  requestAnimationFrame(() => {
+    im.style.transition = 'opacity .18s ease-out, transform .22s ease-out';
+    im.style.opacity = '1'; im.style.transform = 'scale(1)';
+    setTimeout(() => {
+      im.style.transition = 'transform .85s cubic-bezier(.55,.05,.35,1), opacity .85s ease-in';
+      im.style.transform = `translate(${sx}px,${sy}px) scale(${k})`; im.style.opacity = '0.15';
+    }, 520);
+    setTimeout(() => {
+      im.remove(); const t = $('btnPages'); t.classList.remove('pop'); void t.offsetWidth; t.classList.add('pop');
+    }, 520 + 860);
+  });
+}
+
 /* ------------------------------------------------------------------ přehled stránek */
 function renderPages() {
   const list = $('pageList'), pages = S.doc.pages;
@@ -999,7 +1041,7 @@ function renderPages() {
     </div>`).join('');
 }
 $('pageList').addEventListener('click', e => {
-  const card = e.target.closest('.pg'); if (!card) return;
+  const card = e.target.closest('.pg'); if (!card || suppressClick) return;
   const i = +card.dataset.i, mv = e.target.closest('[data-mv]');
   if (mv) {
     const j = i + +mv.dataset.mv, p = S.doc.pages;
@@ -1007,6 +1049,66 @@ $('pageList').addEventListener('click', e => {
   }
   openEditor(i);
 });
+/* změna pořadí: podržet stránku (~0,35 s) a přetáhnout */
+let pdrag = null, suppressClick = false;
+$('pageList').addEventListener('pointerdown', e => {
+  const card = e.target.closest('.pg');
+  if (!card || e.target.closest('[data-mv]') || pdrag) return;
+  const p = pt(e);
+  pdrag = { card, id: e.pointerId, p0: p, p, active: false, timer: setTimeout(() => liftCard(), e.pointerType === 'mouse' ? 200 : 350) };
+});
+function liftCard() {
+  if (!pdrag) return;
+  const { card } = pdrag, r = rectOf(card), list = $('pageList');
+  pdrag.active = true; haptic();
+  const g = card.cloneNode(true); g.classList.add('ghost');
+  Object.assign(g.style, { left: r.left + 'px', top: r.top + 'px', width: r.width + 'px', height: r.height + 'px' });
+  document.body.appendChild(g);
+  pdrag.ghost = g; pdrag.off = [pdrag.p[0] - r.left, pdrag.p[1] - r.top];
+  card.classList.add('lifted'); list.classList.add('dragging');
+  try { list.setPointerCapture(pdrag.id); } catch {}
+  const scroll = () => {                       // u horního / dolního okraje seznam sám posouvá
+    if (!pdrag?.active) return;
+    const L = rectOf(list), y = pdrag.p[1], edge = 70;
+    if (y < L.top + edge) list.scrollTop -= Math.ceil((L.top + edge - y) / 6);
+    else if (y > L.top + L.height - edge) list.scrollTop += Math.ceil((y - (L.top + L.height - edge)) / 6);
+    requestAnimationFrame(scroll);
+  };
+  requestAnimationFrame(scroll);
+}
+$('pageList').addEventListener('pointermove', e => {
+  if (!pdrag || e.pointerId !== pdrag.id) return;
+  const p = pt(e); pdrag.p = p;
+  if (!pdrag.active) {
+    if (Math.hypot(p[0] - pdrag.p0[0], p[1] - pdrag.p0[1]) > 10) { clearTimeout(pdrag.timer); pdrag = null; }   // posouvání seznamu
+    return;
+  }
+  pdrag.ghost.style.left = p[0] - pdrag.off[0] + 'px'; pdrag.ghost.style.top = p[1] - pdrag.off[1] + 'px';
+  const over = document.elementFromPoint(e.clientX, e.clientY)?.closest('.pg');
+  if (over && over !== pdrag.card && !over.classList.contains('ghost')) {
+    const list = $('pageList'), cards = [...list.querySelectorAll('.pg')];
+    const a = cards.indexOf(pdrag.card), b = cards.indexOf(over);
+    list.insertBefore(pdrag.card, a < b ? over.nextSibling : over);
+  }
+});
+// během přetahování nesmí stránka rolovat
+$('pageList').addEventListener('touchmove', e => { if (pdrag?.active) e.preventDefault(); }, { passive: false });
+const dropCard = e => {
+  if (!pdrag || e.pointerId !== pdrag.id) return;
+  clearTimeout(pdrag.timer);
+  const d = pdrag; pdrag = null;
+  if (!d.active) return;
+  d.ghost.remove(); d.card.classList.remove('lifted'); $('pageList').classList.remove('dragging');
+  suppressClick = true; setTimeout(() => suppressClick = false, 50);
+  const order = [...$('pageList').querySelectorAll('.pg')].map(c => +c.dataset.i);
+  if (order.some((v, i) => v !== i)) {
+    S.doc.pages = order.map(i => S.doc.pages[i]); save(); updateCamThumb();
+  }
+  renderPages();
+};
+$('pageList').addEventListener('pointerup', dropCard);
+$('pageList').addEventListener('pointercancel', dropCard);
+$('pageList').addEventListener('contextmenu', e => { if (e.target.closest('.pg')) e.preventDefault(); });
 $('docName').addEventListener('input', e => { S.doc.name = e.target.value; save(); });
 
 /* ------------------------------------------------------------------ editor */

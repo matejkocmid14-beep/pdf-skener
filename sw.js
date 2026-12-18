@@ -1,5 +1,5 @@
 // Offline cache: aplikace + knihovny (OpenCV ~10 MB se stáhne jen jednou)
-const CACHE = 'skener-v8';
+const CACHE = 'skener-v9';
 const APP = ['./', 'index.html', 'app.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-180.png'];
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(APP)).then(() => self.skipWaiting()));

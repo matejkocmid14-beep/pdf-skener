@@ -87,6 +87,18 @@ body.r270 #camView{transform:translate(-50%,-50%) rotate(-90deg)}
 .docname:focus{outline:2px solid #000}
 #pageList{flex:1;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px;padding:16px;align-content:start}
 .pg{position:relative;background:var(--card);border-radius:var(--r);padding:10px;text-align:center;box-shadow:var(--shadow)}
+.hint{margin:10px 20px -6px;font-size:13px;color:var(--mute);text-align:center}
+.pg{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;transition:transform .2s,opacity .2s}
+.pg img{-webkit-user-drag:none;pointer-events:none}
+.pg.lifted{opacity:.25;transform:scale(.94)}
+.pg.ghost{position:fixed;z-index:50;margin:0;pointer-events:none;transition:none;opacity:.96;
+  box-shadow:0 22px 50px rgba(0,0,0,.28);transform:scale(1.06) rotate(-2deg)}
+#pageList.dragging{touch-action:none}
+/* náhled vyfocené stránky, který odletí do miniatury */
+.fly{position:absolute;z-index:6;border-radius:14px;box-shadow:0 18px 50px rgba(0,0,0,.55);background:#fff;
+  transform-origin:0 0;pointer-events:none;opacity:0;transform:scale(.92)}
+.thumb.pop img{animation:pop .45s ease-out}
+@keyframes pop{0%{transform:scale(1)}40%{transform:scale(1.18)}100%{transform:scale(1)}}
 .pg img{width:100%;aspect-ratio:.72;object-fit:contain;background:#f7f7f8;border-radius:14px;display:block}
 .pg span{display:block;font-size:13px;color:var(--mute);margin-top:8px;font-weight:600}
 .pg .mv{position:absolute;top:16px;width:32px;height:32px;border-radius:50%;background:rgba(10,10,10,.75);color:#fff;font-size:17px;line-height:1}
