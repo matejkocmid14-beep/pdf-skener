@@ -6,10 +6,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /* ------------------------------------------------------------------ nastavení */
 const DETECT_W = 480;          // šířka (delší strana) snímku pro detekci
-const DETECT_MS = 90;          // perioda detekce
-const STABLE_FRAMES = 5;       // kolik klidných snímků před odpočtem
-const MOVE_TOL = 0.014;        // max. posun rohu mezi snímky (podíl rozměru)
-const COUNT_MS = 1300;         // délka odpočtu 2 → 1
+const DETECT_MS = 45;          // min. perioda detekce (další snímek hned po dokončení)
+const STABLE_FRAMES = 3;       // kolik klidných snímků před odpočtem
+const MOVE_TOL = 0.022;        // max. odchylka rohu od vyhlazeného rámečku (podíl rozměru)
+const COUNT_MS = 900;          // délka odpočtu 2 → 1
+const GRACE = 3;               // kolik snímků bez detekce se toleruje (výpadek ≠ ztráta)
 const ORIG_MAX = 3000;         // max. rozměr uloženého originálu
 const OUT_MAX = 2400;          // max. rozměr ořezané stránky
 const FILTERS = [
@@ -184,7 +185,7 @@ function contourToQuad(c) {
    Kandidáty hledá několika způsoby (hrany bez textu, jas, „bělost“ papíru) a každého
    ohodnotí: jak dobře jeho 4 strany leží na skutečných hranách, kontrast papír/okolí,
    pravoúhlost a velikost. Vyhrává nejlépe sedící stránka, ne největší plocha. */
-function findQuad(rgba) {
+function findQuad(rgba, hint) {
   const W = rgba.cols, H = rgba.rows, A = W * H;
   const mats = [];
   const M = () => { const m = new cv.Mat(); mats.push(m); return m; };
@@ -234,7 +235,9 @@ function findQuad(rgba) {
     for (const c of cands) {
       // přicvaknout kandidáta na skutečné hrany: hrubě, pak jemně
       const o = refineQuad(refineQuad(c, ed, W, H, 0.035), ed, W, H, 0.012);
-      const sc = scoreQuad(o, ed, gd, W, H);
+      let sc = scoreQuad(o, ed, gd, W, H);
+      // hystereze: kandidát blízko předchozího rámečku má přednost → rámeček „neskáče“
+      if (sc && hint && quadMove(o.map(([x, y]) => [x / W, y / H]), hint) < 0.04) sc *= 1.35;
       if (sc > bestS) { bestS = sc; best = o; }
     }
     return bestS > 0 ? best.map(([x, y]) => [Math.max(0, Math.min(W - 1, x)), Math.max(0, Math.min(H - 1, y))]) : null;
@@ -325,12 +328,12 @@ function scoreQuad(o, ed, gd, W, H) {
          Math.sqrt(area) * (1 - 0.7 * oobFrac) * (0.6 + 0.4 * par);
 }
 /* Detekce na libovolném plátně / obrázku → normalizované rohy (0..1) */
-function detectOn(source, sw, sh) {
+function detectOn(source, sw, sh, hint) {
   const sc = Math.min(1, 800 / Math.max(sw, sh));
   const c = document.createElement('canvas'); c.width = Math.round(sw * sc); c.height = Math.round(sh * sc);
   c.getContext('2d').drawImage(source, 0, 0, c.width, c.height);
   const m = cv.imread(c);
-  try { const q = findQuad(m); return q && q.map(([x, y]) => [x / c.width, y / c.height]); }
+  try { const q = findQuad(m, hint); return q && q.map(([x, y]) => [x / c.width, y / c.height]); }
   finally { m.delete(); }
 }
 
@@ -349,9 +352,9 @@ const quadMove = (a, b) => Math.max(...a.map((p, i) => Math.hypot(p[0] - b[i][0]
 function runLoop() {
   clearTimeout(S.loop);
   const tick = () => {
-    S.loop = setTimeout(tick, DETECT_MS);
-    if (!$('cam').classList.contains('active')) return;
-    try { detectTick(); } catch (e) { console.error(e); }
+    const t0 = performance.now();
+    if ($('cam').classList.contains('active')) { try { detectTick(); } catch (e) { console.error(e); } }
+    S.loop = setTimeout(tick, Math.max(10, DETECT_MS - (performance.now() - t0)));
   };
   tick();
 }
@@ -365,7 +368,7 @@ function detectTick() {
   detCtx.drawImage(v, 0, 0, detCanvas.width, detCanvas.height);
   const id = detCtx.getImageData(0, 0, detCanvas.width, detCanvas.height);
   const m = cv.matFromImageData(id);
-  let q; try { q = findQuad(m); } finally { m.delete(); }
+  let q; try { q = findQuad(m, S.smooth); } finally { m.delete(); }
   const th = thumbOf(id.data, id.width, id.height);
   const raw = q && q.map(([x, y]) => [x / detCanvas.width, y / detCanvas.height]);
   handleDetection(raw, th);
@@ -380,15 +383,16 @@ function handleDetection(raw, th) {
     if (changed || S.lost > 6) { S.armed = true; S.stable = 0; }
   }
 
+  if (!raw && S.smooth && S.lost <= GRACE) return;   // krátký výpadek detekce: nic neresetovat
   if (!raw) {
     S.stable = 0; S.prevRaw = null; cancelCount();
     if (S.lost > 3) { S.smooth = null; drawQuad(null); }
     status(S.auto ? (S.lost > 15 ? 'Ať je vidět celá stránka i s okraji' : 'Hledám dokument…') : 'Ruční režim — stiskni spoušť');
     return;
   }
-  const move = S.prevRaw ? quadMove(raw, S.prevRaw) : 1;
+  const move = S.smooth ? quadMove(raw, S.smooth) : 1;
   S.prevRaw = raw;
-  S.smooth = S.smooth && move < 0.08 ? S.smooth.map((p, i) => [p[0] * .45 + raw[i][0] * .55, p[1] * .45 + raw[i][1] * .55]) : raw;
+  S.smooth = S.smooth && move < 0.08 ? S.smooth.map((p, i) => [p[0] * .5 + raw[i][0] * .5, p[1] * .5 + raw[i][1] * .5]) : raw;
   S.quad = S.smooth;
   drawQuad(S.smooth);
 
@@ -460,8 +464,8 @@ async function capture(manual) {
     navigator.vibrate?.(35);
 
     // přesná detekce na plném snímku, jinak poslední z náhledu, jinak celý snímek
-    let q = S.cvReady ? detectOn(c, c.width, c.height) : null;
-    if (!q && S.quad) q = S.quad;
+    let q = S.cvReady ? detectOn(c, c.width, c.height, S.quad) : null;
+    if (S.quad && (!q || quadMove(q, S.quad) > 0.05)) q = S.quad;
     if (!q) q = [[.04, .04], [.96, .04], [.96, .96], [.04, .96]];
 
     S.refThumb = (() => { const id = detCtx.getImageData(0, 0, detCanvas.width, detCanvas.height); return thumbOf(id.data, id.width, id.height); })();
@@ -660,11 +664,18 @@ $('editDone').onclick = async () => {
   busy(null); show('pages'); renderPages();
 };
 
-/* ruční úprava rohů: nad originálním snímkem */
+/* ruční úprava rohů: nad originálním snímkem, s přiblížením a lupou */
+const V = { s: 1, tx: 0, ty: 0 };            // pohled: zvětšení a posun plátna
+const ZMAX = 6;
 async function setCropMode(on) {
   const layer = $('cropLayer'), btn = document.querySelector('[data-tool=crop]');
   btn.classList.toggle('on', !!on);
-  if (!on) { S.crop = null; layer.hidden = true; layer.querySelectorAll('.handle').forEach(h => h.remove()); return; }
+  $('edit').classList.toggle('cropping', !!on);
+  if (!on) {
+    S.crop = null; layer.hidden = true; $('loupe').hidden = true;
+    layer.querySelectorAll('.handle').forEach(h => h.remove());
+    V.s = 1; V.tx = V.ty = 0; applyView(); return;
+  }
   S.crop = { handles: [] };
   const p = S.doc.pages[S.editIdx];
   const img = await loadImg(p.orig), ec = $('editCanvas');
@@ -673,7 +684,38 @@ async function setCropMode(on) {
   for (let k = 0; k < 4; k++) {
     const h = document.createElement('div'); h.className = 'handle'; h.dataset.k = k; layer.appendChild(h); S.crop.handles.push(h);
   }
-  requestAnimationFrame(placeHandles);
+  requestAnimationFrame(() => { fitToQuad(); });
+}
+/* úvodní pohled: přiblížit na stránku (s okrajem), aby se rohy daly pohodlně posouvat */
+function fitToQuad() {
+  const ec = $('editCanvas'), q = S.edit.quad;
+  const w = ec.offsetWidth, h = ec.offsetHeight, L = $('cropLayer');
+  const xs = q.map(p => p[0]), ys = q.map(p => p[1]);
+  const bw = (Math.max(...xs) - Math.min(...xs)) * w, bh = (Math.max(...ys) - Math.min(...ys)) * h;
+  const s = Math.max(1, Math.min(3, Math.min((L.clientWidth - 40) / (bw * 1.12), (L.clientHeight - 90) / (bh * 1.12))));
+  const cx = ((Math.max(...xs) + Math.min(...xs)) / 2 - .5) * w, cy = ((Math.max(...ys) + Math.min(...ys)) / 2 - .5) * h;
+  V.s = s; V.tx = -cx * s; V.ty = -cy * s - 20 * (s > 1);
+  applyView();
+}
+function clampView() {
+  const ec = $('editCanvas'), w = ec.offsetWidth, h = ec.offsetHeight;
+  const mx = Math.max(0, (w * V.s - w) / 2) + 60, my = Math.max(0, (h * V.s - h) / 2) + 60;
+  V.tx = Math.max(-mx, Math.min(mx, V.tx)); V.ty = Math.max(-my, Math.min(my, V.ty));
+}
+function applyView() {
+  clampView();
+  $('editCanvas').style.transform = V.s === 1 && !V.tx && !V.ty ? '' : `translate(${V.tx}px,${V.ty}px) scale(${V.s})`;
+  $('zFit').textContent = V.s < 1.05 ? '1×' : V.s.toFixed(1).replace('.0', '') + '×';
+  placeHandles();
+}
+/* přiblížit kolem bodu (px, py v souřadnicích vrstvy), bod zůstane pod prstem */
+function zoomAt(ns, px, py) {
+  ns = Math.max(1, Math.min(ZMAX, ns));
+  const ec = $('editCanvas'), cx = ec.offsetLeft + ec.offsetWidth / 2, cy = ec.offsetTop + ec.offsetHeight / 2;
+  const ux = (px - cx - V.tx) / V.s, uy = (py - cy - V.ty) / V.s;
+  V.tx = px - cx - ns * ux; V.ty = py - cy - ns * uy; V.s = ns;
+  if (ns === 1) V.tx = V.ty = 0;
+  applyView();
 }
 function canvasRect() {
   const c = $('editCanvas').getBoundingClientRect(), l = $('cropLayer').getBoundingClientRect();
@@ -685,20 +727,108 @@ function placeHandles() {
   S.crop.handles.forEach((h, k) => { h.style.left = r.x + q[k][0] * r.w + 'px'; h.style.top = r.y + q[k][1] * r.h + 'px'; });
   $('cropPoly').setAttribute('points', q.map(([x, y]) => `${r.x + x * r.w},${r.y + y * r.h}`).join(' '));
 }
+/* lupa: výřez originálu kolem taženého rohu, 3× větší než na obrazovce */
+function drawLoupe(k, lx, ly) {
+  const lp = $('loupe'), ec = $('editCanvas'), r = canvasRect(), q = S.edit.quad;
+  const D = 124, dpr = Math.min(3, devicePixelRatio || 1), size = Math.round(D * dpr);
+  if (lp.width !== size) { lp.width = lp.height = size; }
+  lp.hidden = false;
+  // lupa na opačné straně než prst
+  lp.classList.toggle('right', lx < 170 && ly < 190);
+  const g = lp.getContext('2d');
+  const ix = q[k][0] * ec.width, iy = q[k][1] * ec.height;
+  const pxPerImg = r.w / ec.width;                // obrazovkové px na pixel obrázku
+  const src = D / (3 * pxPerImg);                  // velikost výřezu v px obrázku
+  const sx = ix - src / 2, sy = iy - src / 2, f = size / src;
+  g.fillStyle = '#111'; g.fillRect(0, 0, size, size);
+  // ořezat zdrojový obdélník do hranic obrázku (Safari jinak nekreslí nic)
+  const x0 = Math.max(0, sx), y0 = Math.max(0, sy), x1 = Math.min(ec.width, sx + src), y1 = Math.min(ec.height, sy + src);
+  if (x1 > x0 && y1 > y0) g.drawImage(ec, x0, y0, x1 - x0, y1 - y0, (x0 - sx) * f, (y0 - sy) * f, (x1 - x0) * f, (y1 - y0) * f);
+  // okolní strany rámečku
+  const P = q.map(([x, y]) => [(x * ec.width - sx) * f, (y * ec.height - sy) * f]);
+  g.lineWidth = 2 * dpr; g.strokeStyle = 'rgba(255,255,255,.95)'; g.shadowColor = 'rgba(0,0,0,.8)'; g.shadowBlur = 3 * dpr;
+  g.beginPath(); P.forEach((p, i) => g[i ? 'lineTo' : 'moveTo'](...p)); g.closePath(); g.stroke();
+  // zaměřovač
+  const c = size / 2, a = 14 * dpr;
+  g.shadowBlur = 0; g.lineWidth = 3.5 * dpr; g.strokeStyle = '#000';
+  g.beginPath(); g.moveTo(c - a, c); g.lineTo(c + a, c); g.moveTo(c, c - a); g.lineTo(c, c + a); g.stroke();
+  g.lineWidth = 1.5 * dpr; g.strokeStyle = '#fff';
+  g.beginPath(); g.moveTo(c - a, c); g.lineTo(c + a, c); g.moveTo(c, c - a); g.lineTo(c, c + a); g.stroke();
+}
+
+/* gesta: roh = tažení (s lupou), jinde 1 prst = posun, 2 prsty = přiblížení, dvojklep = přiblížit/oddálit */
+const ptrs = new Map();
+let pinch = null, pan = null, lastTap = 0;
 $('cropLayer').addEventListener('pointerdown', e => {
-  const h = e.target.closest('.handle'); if (!h) return;
-  e.preventDefault(); h.setPointerCapture(e.pointerId);
-  const k = +h.dataset.k;
-  const move = ev => {
-    const r = canvasRect(), l = $('cropLayer').getBoundingClientRect();
-    const x = Math.max(0, Math.min(1, (ev.clientX - l.left - r.x) / r.w));
-    const y = Math.max(0, Math.min(1, (ev.clientY - l.top - r.y) / r.h));
-    S.edit.quad[k] = [x, y]; placeHandles();
-  };
-  const up = () => { h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); h.removeEventListener('pointercancel', up); };
-  h.addEventListener('pointermove', move); h.addEventListener('pointerup', up); h.addEventListener('pointercancel', up);
+  if (e.target.closest('#zoomBar')) return;
+  const L = $('cropLayer').getBoundingClientRect();
+  const h = e.target.closest('.handle');
+  if (h && ptrs.size === 0) {
+    e.preventDefault(); try { h.setPointerCapture(e.pointerId); } catch {}
+    const k = +h.dataset.k;
+    // posun mezi prstem a rohem, ať roh při chycení neskočí
+    const r0 = canvasRect(), q0 = S.edit.quad[k];
+    const offX = (e.clientX - L.left) - (r0.x + q0[0] * r0.w), offY = (e.clientY - L.top) - (r0.y + q0[1] * r0.h);
+    const move = ev => {
+      const r = canvasRect(), l = $('cropLayer').getBoundingClientRect();
+      const lx = ev.clientX - l.left - offX, ly = ev.clientY - l.top - offY;
+      const x = Math.max(0, Math.min(1, (lx - r.x) / r.w)), y = Math.max(0, Math.min(1, (ly - r.y) / r.h));
+      S.edit.quad[k] = [x, y]; placeHandles(); drawLoupe(k, lx, ly);
+    };
+    const up = () => {
+      $('loupe').hidden = true;
+      h.removeEventListener('pointermove', move); h.removeEventListener('pointerup', up); h.removeEventListener('pointercancel', up);
+    };
+    h.addEventListener('pointermove', move); h.addEventListener('pointerup', up); h.addEventListener('pointercancel', up);
+    move(e);
+    return;
+  }
+  e.preventDefault();
+  try { $('cropLayer').setPointerCapture(e.pointerId); } catch {}
+  ptrs.set(e.pointerId, [e.clientX - L.left, e.clientY - L.top]);
+  if (ptrs.size === 2) {
+    const [a, b] = [...ptrs.values()];
+    pinch = { d: Math.hypot(a[0] - b[0], a[1] - b[1]), s: V.s, m: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] }; pan = null;
+  } else if (ptrs.size === 1) {
+    const now = Date.now(), p = ptrs.get(e.pointerId);
+    if (now - lastTap < 300) { zoomAt(V.s > 1.5 ? 1 : 2.5, p[0], p[1]); lastTap = 0; }
+    else lastTap = now;
+    pan = { p, tx: V.tx, ty: V.ty };
+  }
 });
-addEventListener('resize', () => { placeHandles(); drawQuad(S.smooth); });
+$('cropLayer').addEventListener('pointermove', e => {
+  if (!ptrs.has(e.pointerId)) return;
+  const L = $('cropLayer').getBoundingClientRect();
+  ptrs.set(e.pointerId, [e.clientX - L.left, e.clientY - L.top]);
+  if (pinch && ptrs.size >= 2) {
+    const [a, b] = [...ptrs.values()];
+    const m = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+    zoomAt(pinch.s * Math.hypot(a[0] - b[0], a[1] - b[1]) / pinch.d, m[0], m[1]);
+    V.tx += m[0] - pinch.m[0]; V.ty += m[1] - pinch.m[1]; pinch.m = m; pinch.s = V.s;
+    pinch.d = Math.hypot(a[0] - b[0], a[1] - b[1]); applyView();
+  } else if (pan) {
+    const p = ptrs.get(e.pointerId);
+    V.tx = pan.tx + p[0] - pan.p[0]; V.ty = pan.ty + p[1] - pan.p[1]; applyView();
+  }
+});
+const endPtr = e => {
+  ptrs.delete(e.pointerId);
+  if (ptrs.size < 2) pinch = null;
+  if (ptrs.size === 1) { const p = [...ptrs.values()][0]; pan = { p, tx: V.tx, ty: V.ty }; }
+  if (!ptrs.size) pan = null;
+};
+$('cropLayer').addEventListener('pointerup', endPtr);
+$('cropLayer').addEventListener('pointercancel', endPtr);
+$('cropLayer').addEventListener('wheel', e => {
+  e.preventDefault();
+  const L = $('cropLayer').getBoundingClientRect();
+  zoomAt(V.s * Math.exp(-e.deltaY * 0.0025), e.clientX - L.left, e.clientY - L.top);
+}, { passive: false });
+const layerCenter = () => { const L = $('cropLayer'); return [L.clientWidth / 2, L.clientHeight / 2]; };
+$('zIn').onclick = () => zoomAt(V.s * 1.6, ...layerCenter());
+$('zOut').onclick = () => zoomAt(V.s / 1.6, ...layerCenter());
+$('zFit').onclick = () => V.s > 1.05 ? zoomAt(1, ...layerCenter()) : fitToQuad();
+addEventListener('resize', () => { if (S.crop) applyView(); drawQuad(S.smooth); });
 
 /* ------------------------------------------------------------------ PDF */
 const blobToDataURL = b => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });

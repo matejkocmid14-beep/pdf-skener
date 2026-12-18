@@ -68,6 +68,12 @@
     <canvas id="editCanvas"></canvas>
     <div id="cropLayer" hidden>
       <svg id="cropSvg"><polygon id="cropPoly"/></svg>
+      <canvas id="loupe" hidden></canvas>
+      <div id="zoomBar">
+        <button id="zOut" aria-label="Oddálit"><svg viewBox="0 0 24 24"><path d="M6 12h12"/></svg></button>
+        <button id="zFit" aria-label="Celý snímek">1×</button>
+        <button id="zIn" aria-label="Přiblížit"><svg viewBox="0 0 24 24"><path d="M6 12h12M12 6v12"/></svg></button>
+      </div>
     </div>
   </div>
   <div id="filters"></div>

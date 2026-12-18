@@ -78,7 +78,19 @@ svg{fill:none;stroke:currentColor;stroke-width:1.9;stroke-linecap:round;stroke-l
 
 /* ================= editor ================= */
 #stage{flex:1;min-height:0;position:relative;display:flex;align-items:center;justify-content:center;padding:18px 22px;overflow:hidden}
-#editCanvas{max-width:100%;max-height:100%;object-fit:contain;border-radius:14px;box-shadow:0 16px 40px rgba(0,0,0,.18);background:#fff}
+#editCanvas{max-width:100%;max-height:100%;object-fit:contain;border-radius:14px;box-shadow:0 16px 40px rgba(0,0,0,.18);background:#fff;transform-origin:center;will-change:transform}
+#edit.cropping #filters{display:none}
+#edit.cropping #stage{padding:8px;background:#1a1a1c}
+#edit.cropping #editCanvas{border-radius:6px}
+#loupe{position:absolute;top:12px;left:12px;width:124px;height:124px;border-radius:50%;border:3px solid #fff;
+  box-shadow:0 8px 28px rgba(0,0,0,.45),0 0 0 1px rgba(0,0,0,.4);background:#000;pointer-events:none;z-index:3}
+#loupe.right{left:auto;right:12px}
+#loupe[hidden]{display:none}
+#zoomBar{position:absolute;left:50%;bottom:14px;transform:translateX(-50%);display:flex;gap:4px;padding:5px;border-radius:999px;
+  background:rgba(255,255,255,.95);box-shadow:0 6px 20px rgba(0,0,0,.3);z-index:2}
+#zoomBar button{width:44px;height:40px;border-radius:999px;display:grid;place-items:center;font-weight:700;font-size:14px;color:#000}
+#zoomBar button svg{width:20px;height:20px}
+#zoomBar button:active{background:#eee}
 #cropLayer{position:absolute;inset:0;touch-action:none}
 #cropLayer[hidden]{display:none}
 #cropSvg{position:absolute;inset:0;width:100%;height:100%}
