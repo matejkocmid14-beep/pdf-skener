@@ -19,7 +19,8 @@ const FILTERS = [
 /* ------------------------------------------------------------------ stav */
 const S = {
   cvReady: false, stream: null, track: null, torch: false,
-  flash: localStorage.getItem('flash') || 'auto',   // auto | on | off
+  flash: localStorage.getItem('flash2') || 'auto',  // auto (při každém focení) | on | off
+  torchOn: false,
   auto: localStorage.getItem('auto') !== '0',
   loop: null, quad: null, smooth: null, prevRaw: null, stable: 0, lost: 0,
   counting: false, countT0: 0, armed: true, refThumb: null, refQuad: null, capturing: false,
@@ -103,7 +104,13 @@ async function startCamera() {
   try { await S.track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch {}
   await sleep(300);
   const caps = S.track.getCapabilities?.() || {};
+  // některé prohlížeče svítilnu neohlásí v capabilities — zkusíme ji krátce zapnout a vypnout
   S.torch = !!caps.torch;
+  if (!S.torch && navigator.mediaDevices.getSupportedConstraints?.().torch) {
+    try { await S.track.applyConstraints({ advanced: [{ torch: true }] }); S.torch = S.track.getSettings?.().torch === true;
+          await S.track.applyConstraints({ advanced: [{ torch: false }] }); } catch {}
+  }
+  S.torchOn = false;
   updateFlashBtn();
   if (S.flash === 'on') setTorch(true);
   runLoop();
@@ -113,8 +120,10 @@ function stopCamera() {
   if (S.stream) { S.stream.getTracks().forEach(t => t.stop()); S.stream = null; S.track = null; }
 }
 async function setTorch(on) {
-  if (!S.torch || !S.track) return false;
-  try { await S.track.applyConstraints({ advanced: [{ torch: on }] }); return true; } catch { return false; }
+  if (!S.torch || !S.track || S.torchOn === on) return S.torchOn === on;
+  S.torchOn = on; $('btnFlash').classList.toggle('lit', on);
+  try { await S.track.applyConstraints({ advanced: [{ torch: on }] }); return true; }
+  catch { S.torchOn = false; $('btnFlash').classList.remove('lit'); return false; }
 }
 const FLASH_SVG = {
   auto: '<svg viewBox="0 0 24 24"><path d="M13 2 5 13h6l-1 9 8-11h-6z"/></svg>',
@@ -171,43 +180,149 @@ function contourToQuad(c) {
   if (!q) { const h = new cv.Mat(); cv.convexHull(c, h, false, true); q = tryApprox(h); h.delete(); }
   return q;
 }
-/* Hlavní detekce: vrací 4 rohy v pixelech vstupní matice, nebo null. */
+/* Hlavní detekce: vrací 4 rohy v pixelech vstupní matice, nebo null.
+   Kandidáty hledá několika způsoby (hrany bez textu, jas, „bělost“ papíru) a každého
+   ohodnotí: jak dobře jeho 4 strany leží na skutečných hranách, kontrast papír/okolí,
+   pravoúhlost a velikost. Vyhrává nejlépe sedící stránka, ne největší plocha. */
 function findQuad(rgba) {
   const W = rgba.cols, H = rgba.rows, A = W * H;
-  const gray = new cv.Mat(), blur = new cv.Mat(), edges = new cv.Mat(), bin = new cv.Mat();
-  const k = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
-  let best = null, bestA = 0;
-  const consider = (contours) => {
-    for (let i = 0; i < contours.size(); i++) {
-      const c = contours.get(i);
-      const a = cv.contourArea(c);
-      if (a < A * 0.12 || a <= bestA * 0.9) { c.delete(); continue; }
-      const q = contourToQuad(c); c.delete();
-      if (!q) continue;
-      const o = orderPts(q), qa = polyArea(o);
-      if (qa < A * 0.12 || qa > A * 0.985 || !goodAngles(o)) continue;
-      if (qa > bestA) { bestA = qa; best = o; }
+  const mats = [];
+  const M = () => { const m = new cv.Mat(); mats.push(m); return m; };
+  const gray = M(), clean = M(), blur = M(), e1 = M(), e2 = M(), edgeMap = M(), bin = M(), rgb = M(), hsv = M(), white = M();
+  const k3 = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3)); mats.push(k3);
+  const kt = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(odd(Math.round(Math.max(W, H) / 50)), odd(Math.round(Math.max(W, H) / 50)))); mats.push(kt);
+  const cands = [];
+  const collect = (src, mode) => {
+    const cs = new cv.MatVector(), hi = new cv.Mat();
+    cv.findContours(src, cs, hi, mode, cv.CHAIN_APPROX_SIMPLE);
+    for (let i = 0; i < cs.size(); i++) {
+      const c = cs.get(i);
+      if (cv.contourArea(c) > A * 0.08) { const q = contourToQuad(c); if (q) cands.push(orderPts(q)); }
+      c.delete();
     }
+    cs.delete(); hi.delete();
   };
   try {
     cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
-    cv.GaussianBlur(gray, blur, new cv.Size(5, 5), 0);
-    // 1) hrany
-    cv.Canny(blur, edges, 30, 100);
-    cv.dilate(edges, edges, k, new cv.Point(-1, -1), 2);
-    let cs = new cv.MatVector(), hi = new cv.Mat();
-    cv.findContours(edges, cs, hi, cv.RETR_LIST, cv.CHAIN_APPROX_SIMPLE);
-    consider(cs); cs.delete(); hi.delete();
-    // 2) jas (papír bývá světlejší než podklad)
+    // „vymazání“ textu: morfologické uzavření zalije tmavá písmena bílou, okraj papíru zůstane
+    cv.morphologyEx(gray, clean, cv.MORPH_CLOSE, kt);
+    cv.GaussianBlur(clean, blur, new cv.Size(5, 5), 0);
+    // 1) hrany — citlivější a přísnější průchod
+    cv.Canny(blur, e1, 20, 60);
+    cv.Canny(blur, e2, 50, 140);
+    cv.bitwise_or(e1, e2, edgeMap);
+    cv.dilate(e1, e1, k3, new cv.Point(-1, -1), 2); collect(e1, cv.RETR_LIST);
+    cv.dilate(e2, e2, k3, new cv.Point(-1, -1), 2); collect(e2, cv.RETR_LIST);
+    // 2) jas (Otsu na očištěném obrazu)
     cv.threshold(blur, bin, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
-    cv.morphologyEx(bin, bin, cv.MORPH_CLOSE, k, new cv.Point(-1, -1), 3);
-    cs = new cv.MatVector(); hi = new cv.Mat();
-    cv.findContours(bin, cs, hi, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
-    consider(cs); cs.delete(); hi.delete();
-  } finally {
-    gray.delete(); blur.delete(); edges.delete(); bin.delete(); k.delete();
+    cv.morphologyEx(bin, bin, cv.MORPH_OPEN, k3, new cv.Point(-1, -1), 2);
+    collect(bin, cv.RETR_EXTERNAL);
+    // 3) bělost papíru: světlé a nebarevné (V − S)
+    cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB); cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
+    const ch = new cv.MatVector(); cv.split(hsv, ch);
+    const s = ch.get(1), v = ch.get(2);
+    cv.subtract(v, s, white); s.delete(); v.delete(); ch.delete();
+    cv.morphologyEx(white, white, cv.MORPH_CLOSE, kt);
+    cv.GaussianBlur(white, white, new cv.Size(5, 5), 0);
+    cv.threshold(white, white, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
+    cv.morphologyEx(white, white, cv.MORPH_OPEN, k3, new cv.Point(-1, -1), 2);
+    collect(white, cv.RETR_EXTERNAL);
+
+    // hodnocení kandidátů
+    const ed = edgeMap.data, gd = blur.data;
+    let best = null, bestS = 0;
+    for (const c of cands) {
+      // přicvaknout kandidáta na skutečné hrany: hrubě, pak jemně
+      const o = refineQuad(refineQuad(c, ed, W, H, 0.035), ed, W, H, 0.012);
+      const sc = scoreQuad(o, ed, gd, W, H);
+      if (sc > bestS) { bestS = sc; best = o; }
+    }
+    return bestS > 0 ? best.map(([x, y]) => [Math.max(0, Math.min(W - 1, x)), Math.max(0, Math.min(H - 1, y))]) : null;
+  } finally { mats.forEach(m => m.delete()); }
+}
+/* Pro každou stranu hledá kolmo (±tol px) nejbližší hranu. Vrací skóre a body hran pro doladění. */
+function sideHits(o, ed, W, H, tol) {
+  const cx = (o[0][0] + o[1][0] + o[2][0] + o[3][0]) / 4, cy = (o[0][1] + o[1][1] + o[2][1] + o[3][1]) / 4;
+  const N = 40, sides = [];
+  for (let k = 0; k < 4; k++) {
+    const a = o[k], b = o[(k + 1) % 4], len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    let nx = -(b[1] - a[1]) / len, ny = (b[0] - a[0]) / len;
+    const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+    if ((mx + nx - cx) ** 2 + (my + ny - cy) ** 2 < (mx - cx) ** 2 + (my - cy) ** 2) { nx = -nx; ny = -ny; }
+    const pts = []; let n = 0;
+    for (let i = 3; i < N - 3; i++) {
+      const t = i / (N - 1), x = a[0] + (b[0] - a[0]) * t, y = a[1] + (b[1] - a[1]) * t;
+      if (x < 0 || y < 0 || x >= W || y >= H) continue;
+      n++;
+      for (let dd = 0; dd <= tol; dd++) {
+        let hit = null;
+        for (const sg of dd ? [1, -1] : [1]) {
+          const xi = Math.round(x + nx * dd * sg), yi = Math.round(y + ny * dd * sg);
+          if (xi >= 0 && yi >= 0 && xi < W && yi < H && ed[yi * W + xi]) { hit = [xi, yi]; break; }
+        }
+        if (hit) { pts.push(hit); break; }
+      }
+    }
+    sides.push({ f: n ? pts.length / n : 0, pts, nx, ny, n });
   }
-  return best;
+  return sides;
+}
+/* proloží přímku body (PCA) a vrátí [bod, směr] */
+function fitLine(pts) {
+  let mx = 0, my = 0; for (const [x, y] of pts) { mx += x; my += y; } mx /= pts.length; my /= pts.length;
+  let sxx = 0, sxy = 0, syy = 0; for (const [x, y] of pts) { sxx += (x - mx) ** 2; sxy += (x - mx) * (y - my); syy += (y - my) ** 2; }
+  const th = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  return [[mx, my], [Math.cos(th), Math.sin(th)]];
+}
+function intersect([p, d], [q, e]) {
+  const den = d[0] * e[1] - d[1] * e[0]; if (Math.abs(den) < 1e-6) return null;
+  const t = ((q[0] - p[0]) * e[1] - (q[1] - p[1]) * e[0]) / den;
+  return [p[0] + d[0] * t, p[1] + d[1] * t];
+}
+/* doladění rohů: každou stranu nahradí přímkou proloženou skutečnými body hrany */
+function refineQuad(o, ed, W, H, tolF = 0.015) {
+  const tol = Math.max(3, Math.round(Math.max(W, H) * tolF));
+  const sides = sideHits(o, ed, W, H, tol);
+  if (sides.some(s => s.pts.length < 6)) return o;
+  const L = sides.map(s => fitLine(s.pts));
+  const r = [];
+  for (let k = 0; k < 4; k++) {          // roh k leží mezi stranou k-1 a k
+    const p = intersect(L[(k + 3) % 4], L[k]);
+    if (!p || Math.hypot(p[0] - o[k][0], p[1] - o[k][1]) > Math.max(W, H) * 0.08) return o;
+    r.push([Math.max(-W * 0.02, Math.min(W * 1.02, p[0])), Math.max(-H * 0.02, Math.min(H * 1.02, p[1]))]);
+  }
+  return goodAngles(r) ? r : o;
+}
+function scoreQuad(o, ed, gd, W, H) {
+  const area = polyArea(o) / (W * H);
+  if (area < 0.08 || area > 0.97 || !goodAngles(o)) return 0;
+  const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
+  const s1 = (d(o[0], o[1]) + d(o[3], o[2])) / 2, s2 = (d(o[0], o[3]) + d(o[1], o[2])) / 2;
+  if (Math.max(s1, s2) / Math.max(1, Math.min(s1, s2)) > 3.2) return 0;
+  // opačné strany by měly mít podobnou délku (papír, ne libovolný lichoběžník)
+  const par = Math.min(d(o[0], o[1]), d(o[3], o[2])) / Math.max(d(o[0], o[1]), d(o[3], o[2])) *
+              Math.min(d(o[0], o[3]), d(o[1], o[2])) / Math.max(d(o[0], o[3]), d(o[1], o[2]));
+  if (par < 0.35) return 0;
+  const tol = Math.max(3, Math.round(Math.max(W, H) * 0.012));
+  const sides = sideHits(o, ed, W, H, tol);
+  const edgeFrac = sides.reduce((s, x) => s + x.f, 0) / 4, minSide = Math.min(...sides.map(x => x.f));
+  // kontrast papír / okolí a podíl strany mimo záběr
+  const off = Math.max(3, Math.round(Math.max(W, H) * 0.015));
+  let inS = 0, inN = 0, outS = 0, outN = 0, oob = 0, tot = 0;
+  for (let k = 0; k < 4; k++) {
+    const a = o[k], b = o[(k + 1) % 4], { nx, ny } = sides[k];
+    for (let i = 2; i < 18; i++) {
+      const t = i / 19, x = a[0] + (b[0] - a[0]) * t, y = a[1] + (b[1] - a[1]) * t; tot++;
+      const ix = Math.round(x - nx * off), iy = Math.round(y - ny * off), ox = Math.round(x + nx * off), oy = Math.round(y + ny * off);
+      if (ix >= 0 && iy >= 0 && ix < W && iy < H) { inS += gd[iy * W + ix]; inN++; }
+      if (ox >= 0 && oy >= 0 && ox < W && oy < H) { outS += gd[oy * W + ox]; outN++; } else oob++;
+    }
+  }
+  const contrast = inN && outN ? (inS / inN - outS / outN) / 255 : 0;
+  const oobFrac = oob / tot;
+  if (edgeFrac < 0.5 || minSide < 0.25) return 0;            // strany musí opravdu ležet na hranách
+  return edgeFrac ** 2 * (0.5 + minSide) * (1 + 2.5 * Math.max(-0.15, contrast)) *
+         Math.sqrt(area) * (1 - 0.7 * oobFrac) * (0.6 + 0.4 * par);
 }
 /* Detekce na libovolném plátně / obrázku → normalizované rohy (0..1) */
 function detectOn(source, sw, sh) {
@@ -268,7 +383,7 @@ function handleDetection(raw, th) {
   if (!raw) {
     S.stable = 0; S.prevRaw = null; cancelCount();
     if (S.lost > 3) { S.smooth = null; drawQuad(null); }
-    status(S.auto ? 'Hledám dokument…' : 'Ruční režim — stiskni spoušť');
+    status(S.auto ? (S.lost > 15 ? 'Ať je vidět celá stránka i s okraji' : 'Hledám dokument…') : 'Ruční režim — stiskni spoušť');
     return;
   }
   const move = S.prevRaw ? quadMove(raw, S.prevRaw) : 1;
@@ -289,13 +404,14 @@ function handleDetection(raw, th) {
     const el = performance.now() - S.countT0;
     $('count').textContent = el < COUNT_MS / 2 ? '2' : '1';
     status('Drž telefon v klidu…');
-    if (el >= COUNT_MS) { cancelCount(); capture(false); }
+    if (el >= COUNT_MS) { capture(false); cancelCount(); }
   } else if (S.stable >= STABLE_FRAMES) {
     startCount();
   } else status(S.stable > 1 ? 'Drž telefon v klidu' : 'Rozpoznávám okraje…');
 }
 function startCount() {
   S.counting = true; S.countT0 = performance.now();
+  if (S.flash !== 'off') setTorch(true);   // rozsvítit už při odpočtu, ať se expozice ustálí
   $('shutter').classList.add('counting'); $('count').textContent = '2';
   const r = $('ring'), c = r.firstElementChild;
   r.classList.remove('run'); c.style.transitionDuration = '0ms'; c.style.strokeDashoffset = 226.2;
@@ -305,6 +421,7 @@ function startCount() {
 function cancelCount() {
   if (!S.counting && !$('shutter').classList.contains('counting')) return;
   S.counting = false;
+  if (S.flash === 'auto' && !S.capturing) setTorch(false);
   $('shutter').classList.remove('counting'); $('count').textContent = '';
   const r = $('ring'), c = r.firstElementChild;
   r.classList.remove('run'); c.style.transitionDuration = '0ms'; c.style.strokeDashoffset = 226.2;
@@ -312,11 +429,14 @@ function cancelCount() {
 }
 function drawQuad(q) {
   const svg = $('overlay'), v = $('video'), poly = $('quad');
-  if (!q || !v.videoWidth) { poly.setAttribute('points', ''); return; }
+  const cg = $('corners');
+  if (!q || !v.videoWidth) { poly.setAttribute('points', ''); cg.innerHTML = ''; return; }
   const cw = svg.clientWidth, ch = svg.clientHeight, vw = v.videoWidth, vh = v.videoHeight;
   const s = Math.max(cw / vw, ch / vh), ox = (cw - vw * s) / 2, oy = (ch - vh * s) / 2;
   svg.setAttribute('viewBox', `0 0 ${cw} ${ch}`);
-  poly.setAttribute('points', q.map(([x, y]) => `${(ox + x * vw * s).toFixed(1)},${(oy + y * vh * s).toFixed(1)}`).join(' '));
+  const pts = q.map(([x, y]) => [(ox + x * vw * s).toFixed(1), (oy + y * vh * s).toFixed(1)]);
+  poly.setAttribute('points', pts.map(p => p.join(',')).join(' '));
+  cg.innerHTML = pts.map(([x, y]) => `<circle cx="${x}" cy="${y}" r="7"/>`).join('');
 }
 
 /* ------------------------------------------------------------------ focení */
@@ -325,12 +445,17 @@ async function capture(manual) {
   if (S.capturing || !S.stream || !v.videoWidth) return;
   S.capturing = true;
   try {
-    const useFlash = S.flash === 'auto' && S.torch;
-    if (useFlash) { await setTorch(true); await sleep(550); }   // blesk + chvíle na expozici
+    // blesk: zapne se při KAŽDÉM focení (pokud není vypnutý); během odpočtu už svítí
+    const useFlash = S.flash !== 'off' && S.torch;
+    if (useFlash) {
+      const wasOn = S.torchOn;
+      await setTorch(true);
+      await sleep(wasOn ? 120 : 700);   // čas na doostření a expozici se světlem
+    }
     const vw = v.videoWidth, vh = v.videoHeight, sc = Math.min(1, ORIG_MAX / Math.max(vw, vh));
     const c = document.createElement('canvas'); c.width = Math.round(vw * sc); c.height = Math.round(vh * sc);
     c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
-    if (useFlash) setTorch(false);
+    if (useFlash && S.flash === 'auto') setTorch(false);
     const fx = $('flashFx'); fx.style.opacity = .85; setTimeout(() => fx.style.opacity = 0, 120);
     navigator.vibrate?.(35);
 
@@ -610,13 +735,13 @@ async function exportPdf() {
 }
 
 /* ------------------------------------------------------------------ ovládání kamery */
-$('shutter').onclick = () => { cancelCount(); S.armed = true; capture(true); };
+$('shutter').onclick = () => { S.armed = true; capture(true); cancelCount(); };
 $('btnFlash').onclick = async () => {
   S.flash = { auto: 'on', on: 'off', off: 'auto' }[S.flash];
-  localStorage.setItem('flash', S.flash); updateFlashBtn();
+  localStorage.setItem('flash2', S.flash); updateFlashBtn();
   await setTorch(S.flash === 'on');
   if (!S.torch && S.stream) toast('Tento prohlížeč neumí ovládat blesk (svítilnu).');
-  else toast({ auto: 'Blesk: automaticky při focení', on: 'Blesk: trvale zapnutý', off: 'Blesk: vypnutý' }[S.flash], 1400);
+  else toast({ auto: 'Blesk: při každém focení', on: 'Blesk: trvale zapnutý', off: 'Blesk: vypnutý' }[S.flash], 1400);
 };
 $('btnAuto').onclick = () => {
   S.auto = !S.auto; localStorage.setItem('auto', S.auto ? '1' : '0');
