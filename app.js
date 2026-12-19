@@ -366,8 +366,10 @@ function scoreQuad(o, ed, gd, W, H) {
   const ref = vals[Math.floor(vals.length * 0.8)] || 1;
   const darkFrac = vals.filter(v => v < ref * 0.6).length / (vals.length || 1);
   if (darkFrac > 0.3) return 0;
+  // naučeno: tvar stránek, které obvykle skenuješ
+  const arL = 1 + 0.35 * arLikeness(Math.min(s1, s2) / Math.max(s1, s2));
   return (1 - darkFrac) ** 3 * edgeFrac ** 2 * (0.5 + minSide) * (1 + 2.5 * Math.max(-0.15, contrast)) *
-         Math.sqrt(area) * (1 - 0.7 * oobFrac) * (0.6 + 0.4 * par);
+         Math.sqrt(area) * (1 - 0.7 * oobFrac) * (0.6 + 0.4 * par) * arL;
 }
 /* Detekce na libovolném plátně / obrázku → normalizované rohy (0..1) */
 function detectOn(source, sw, sh, hint) {
@@ -633,8 +635,8 @@ async function storeShot(c, blob, q, blocks = null) {
   if (blocks?.length && S.retakeIdx >= 0) blocks = blocks.slice(0, 1);
   if (blocks?.length) {
     for (let i = 0; i < blocks.length; i++)
-      await addPage(blob, c.width, c.height, blocks[i], S.cvReady ? fpFromCanvas(c, blocks[i]) : null, i < blocks.length - 1);
-  } else await addPage(blob, c.width, c.height, q, S.cvReady ? fpFromCanvas(c, q) : null);
+      await addPage(blob, c.width, c.height, blocks[i], S.cvReady ? fpFromCanvas(c, blocks[i]) : null, i < blocks.length - 1, 'book');
+  } else await addPage(blob, c.width, c.height, q, S.cvReady ? fpFromCanvas(c, q) : null, false, S.fmt ? 'fixed' : 'normal');
 }
 /* bloky textu (kniha) seřazené zleva doprava tak, jak je vidí telefon */
 const bookBlocks = (src, w, h, L) => textBlocks(src, w, h, L).map(b => devQ(b.quad))
@@ -973,8 +975,11 @@ async function renderPage(page) {
   const c = await renderTo(document.createElement('canvas'), page);
   page.out = await canvasBlob(c, .88); page.ow = c.width; page.oh = c.height;
 }
-async function addPage(blob, w, h, quad, fp = null, quiet = false) {
-  const page = { id: Date.now() + Math.random().toString(36).slice(2, 6), orig: blob, w, h, quad, filter: 'auto', rot: 0, fp, size: S.shotSize };
+async function addPage(blob, w, h, quad, fp = null, quiet = false, mode = null) {
+  // raw = co našla detekce, quad = po naučené korekci (z rozdílu raw → finální ořez se učí)
+  const adj = mode ? applyLearn(quad, mode, w, h) : quad;
+  const page = { id: Date.now() + Math.random().toString(36).slice(2, 6), orig: blob, w, h, quad: adj, raw: quad.map(p => [...p]), mode,
+                 filter: learnedFilter(), rot: 0, fp, size: S.shotSize };
   await renderPage(page);
   if (!S.doc.name) S.doc.name = defaultName();
   if (S.retakeIdx >= 0 && S.doc.pages[S.retakeIdx]) S.doc.pages.splice(S.retakeIdx, 1, page);
@@ -1008,6 +1013,87 @@ async function importFiles(files) {
   busy(null);
 }
 
+/* ---------- učení z úprav (vše jen v tomto telefonu, nic se neodesílá) ----------
+   1) Oprava ořezu: když posuneš rohy, uloží se posun každého rohu vůči tomu, co našla detekce
+      (v souřadnicích stránky: o kolik šířky / výšky). Průměr posunů se pak přičte k dalším
+      detekcím – kdo vždy rozšiřuje okraje knihy, tomu je aplikace sama rozšíří.
+      Stránky vyexportované bez úpravy se počítají jako „detekce byla správně“ (posun 0).
+   2) Co skenuješ: tvar (poměr stran) potvrzených stránek – detekce pak dává přednost
+      kandidátům podobného tvaru.
+   3) Oblíbený filtr: když většinou volíš jiný filtr, nové stránky ho dostanou rovnou. */
+const LEARN_MAX = 40;
+const Lrn = (() => { try { return JSON.parse(localStorage.getItem('learn')) || {}; } catch { return {}; } })();
+Lrn.s ||= { normal: [], book: [] }; Lrn.ar ||= []; Lrn.f ||= []; Lrn.miss ||= 0;
+const saveLearn = () => { try { localStorage.setItem('learn', JSON.stringify(Lrn)); } catch {} };
+const upsert = (arr, item, max = LEARN_MAX) => { const i = arr.findIndex(x => x.id === item.id); if (i >= 0) arr[i] = item; else arr.push(item); while (arr.length > max) arr.shift(); };
+/* lokální osy stránky v pixelech: ex = „šířka“, ey = „výška“ */
+function quadAxes(q, w, h) {
+  const P = q.map(([x, y]) => [x * w, y * h]);
+  return [[(P[1][0] - P[0][0] + P[2][0] - P[3][0]) / 2, (P[1][1] - P[0][1] + P[2][1] - P[3][1]) / 2],
+          [(P[3][0] - P[0][0] + P[2][0] - P[1][0]) / 2, (P[3][1] - P[0][1] + P[2][1] - P[1][1]) / 2]];
+}
+/* posun rohů finálního ořezu vůči detekci → [[du,dv]×4] (podíl šířky / výšky stránky) */
+function quadDelta(raw, fin, w, h) {
+  const [ex, ey] = quadAxes(raw, w, h), det = ex[0] * ey[1] - ex[1] * ey[0];
+  if (Math.abs(det) < 1e-6) return null;
+  return raw.map((p, k) => {
+    const dx = (fin[k][0] - p[0]) * w, dy = (fin[k][1] - p[1]) * h;
+    return [(dx * ey[1] - dy * ey[0]) / det, (ex[0] * dy - ex[1] * dx) / det];
+  });
+}
+function learnedBias(mode) {
+  const arr = Lrn.s[mode]; if (!arr || arr.filter(x => x.e).length < 2) return null;   // aspoň 2 skutečné opravy
+  const b = [0, 1, 2, 3].map(k => [0, 1].map(j => arr.reduce((a, x) => a + x.d[k][j], 0) / arr.length));
+  const cl = v => Math.max(-0.1, Math.min(0.1, v));
+  const out = b.map(([u, v]) => [cl(u), cl(v)]);
+  return out.some(([u, v]) => Math.abs(u) > 0.003 || Math.abs(v) > 0.003) ? out : null;
+}
+/* naučená korekce detekovaného rámečku */
+function applyLearn(q, mode, w, h) {
+  const b = mode && learnedBias(mode); if (!b || !q) return q;
+  const [ex, ey] = quadAxes(q, w, h);
+  return q.map((p, k) => [p[0] + (b[k][0] * ex[0] + b[k][1] * ey[0]) / w, p[1] + (b[k][0] * ex[1] + b[k][1] * ey[1]) / h]);
+}
+const pageAR = (q, w, h) => { const [ex, ey] = quadAxes(q, w, h), a = Math.hypot(...ex), b = Math.hypot(...ey); return Math.min(a, b) / Math.max(a, b, 1); };
+/* jak moc se poměr stran kandidáta podobá dříve potvrzeným stránkám (0..1) */
+function arLikeness(ar) {
+  if (Lrn.ar.length < 3) return 0;
+  return Lrn.ar.reduce((a, x) => a + Math.exp(-(((ar - x.v) / 0.05) ** 2)), 0) / Lrn.ar.length;
+}
+/* úprava v editoru → poučit se */
+function learnFromEdit(p) {
+  if (!p.raw || !p.mode || p.mode === 'fixed') return;
+  const d = quadDelta(p.raw, p.quad, p.w, p.h); if (!d) return;
+  const big = d.some(([u, v]) => Math.abs(u) > 0.25 || Math.abs(v) > 0.25);
+  if (big) {                       // detekce chytla úplně něco jiného – to není „styl ořezu“
+    if (!p.missed) { Lrn.miss++; p.missed = true; }
+    Lrn.s[p.mode] = Lrn.s[p.mode].filter(x => x.id !== p.id);
+  } else {
+    const e = d.some(([u, v]) => Math.abs(u) > 0.004 || Math.abs(v) > 0.004);
+    upsert(Lrn.s[p.mode], { id: p.id, d, e });
+  }
+  if (p.mode === 'normal') upsert(Lrn.ar, { id: p.id, v: pageAR(p.quad, p.w, p.h) });
+  saveLearn();
+}
+/* export = potvrzení: neupravené stránky byly v pořádku, zapamatovat tvar a filtr */
+function learnFromExport(pages) {
+  for (const p of pages) {
+    if (p.raw && p.mode && p.mode !== 'fixed' && !p.missed && !Lrn.s[p.mode].some(x => x.id === p.id)) {
+      const d = quadDelta(p.raw, p.quad, p.w, p.h);
+      if (d && !d.some(([u, v]) => Math.abs(u) > 0.25 || Math.abs(v) > 0.25))
+        upsert(Lrn.s[p.mode], { id: p.id, d, e: d.some(([u, v]) => Math.abs(u) > 0.004 || Math.abs(v) > 0.004) });
+    }
+    if (p.mode === 'normal') upsert(Lrn.ar, { id: p.id, v: pageAR(p.quad, p.w, p.h) });
+    upsert(Lrn.f, { id: p.id, v: p.filter }, 60);
+  }
+  saveLearn();
+}
+function learnedFilter() {
+  if (Lrn.f.length < 4) return 'auto';
+  const cnt = {}; for (const x of Lrn.f) cnt[x.v] = (cnt[x.v] || 0) + 1;
+  const [best, n] = Object.entries(cnt).sort((a, b) => b[1] - a[1])[0];
+  return n / Lrn.f.length >= 0.6 && FILTERS.some(([k]) => k === best) ? best : 'auto';
+}
 /* ---------- zpětná vazba po vyfocení ---------- */
 /* jemné zavibrování: Android = Vibration API; iPhone (Safari 18+) = haptika přepínače */
 let hapticEl = null;
@@ -1182,6 +1268,7 @@ async function commitEdit() {
   try {
     if (qc) { try { const im = await loadImg(p.orig), c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight; c.getContext('2d').drawImage(im, 0, 0); p.fp = fpFromCanvas(c, S.edit.quad); } catch {} }
     Object.assign(p, { quad: S.edit.quad.map(q => [...q]), filter: S.edit.filter, rot: S.edit.rot });
+    if (qc) learnFromEdit(p);
     await renderPage(p); save(); updateCamThumb();
   } finally { busy(null); }
 }
@@ -1415,6 +1502,7 @@ addEventListener('resize', () => { if (S.crop) applyView(); drawQuad(S.smooth); 
 const blobToDataURL = b => new Promise(r => { const f = new FileReader(); f.onload = () => r(f.result); f.readAsDataURL(b); });
 async function exportPdf() {
   if (!S.doc.pages.length) { toast('Nejdřív naskenuj nějakou stránku'); return; }
+  learnFromExport(S.doc.pages);
   busy('Vytvářím PDF…');
   let file;
   try {
@@ -1506,6 +1594,6 @@ document.addEventListener('visibilitychange', () => {
   startCamera();
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   // test hook pro vývoj
-  window.__scanner = { S, textBlocks, runLoop, fixedQuad, paperIn, devQ, goPage, setRot: r => { S.forceRot = r; applyOrientation(); }, bookBlocks, findQuad, detectOn, importFiles, renderPages, show, fingerprint, fpSim, fpFromCanvas };
+  window.__scanner = { S, Lrn, learnedBias, applyLearn, quadDelta, learnFromEdit, learnFromExport, learnedFilter, commitEdit: () => commitEdit(), openEditor: i => openEditor(i), textBlocks, runLoop, fixedQuad, paperIn, devQ, goPage, setRot: r => { S.forceRot = r; applyOrientation(); }, bookBlocks, findQuad, detectOn, importFiles, renderPages, show, fingerprint, fpSim, fpFromCanvas };
 })();
 }
