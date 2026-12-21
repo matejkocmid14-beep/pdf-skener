@@ -254,7 +254,7 @@ function findQuad(rgba, hint) {
     cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB); cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV);
     const ch = new cv.MatVector(); cv.split(hsv, ch);
     const s = ch.get(1), v = ch.get(2);
-    cv.subtract(v, s, white); s.delete(); v.delete(); ch.delete();
+    cv.subtract(v, s, white); const sat = M(); s.copyTo(sat); s.delete(); v.delete(); ch.delete();
     cv.morphologyEx(white, white, cv.MORPH_CLOSE, kt);
     cv.GaussianBlur(white, white, new cv.Size(5, 5), 0);
     cv.threshold(white, white, 0, 255, cv.THRESH_BINARY + cv.THRESH_OTSU);
@@ -262,12 +262,12 @@ function findQuad(rgba, hint) {
     collect(white, cv.RETR_EXTERNAL);
 
     // hodnocení kandidátů
-    const ed = edgeMap.data, gd = blur.data;
+    const ed = edgeMap.data, gd = blur.data, pap = { raw: gray.data, sat: sat.data };
     let best = null, bestS = 0;
     for (const c of cands) {
       // přicvaknout kandidáta na skutečné hrany: hrubě, pak jemně
       const o = refineQuad(refineQuad(c, ed, W, H, 0.035), ed, W, H, 0.012);
-      let sc = scoreQuad(o, ed, gd, W, H);
+      let sc = scoreQuad(o, ed, gd, W, H, pap);
       // hystereze: kandidát blízko předchozího rámečku má přednost → rámeček „neskáče“
       if (sc && hint && quadMove(o.map(([x, y]) => [x / W, y / H]), hint) < 0.04) sc *= 1.35;
       if (sc > bestS) { bestS = sc; best = o; }
@@ -328,7 +328,7 @@ function refineQuad(o, ed, W, H, tolF = 0.015) {
   }
   return goodAngles(r) ? r : o;
 }
-function scoreQuad(o, ed, gd, W, H) {
+function scoreQuad(o, ed, gd, W, H, pap = null) {
   const area = polyArea(o) / (W * H);
   if (area < 0.03 || area > 0.97 || !goodAngles(o)) return 0;
   const d = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1]);
@@ -370,11 +370,36 @@ function scoreQuad(o, ed, gd, W, H) {
   const ref = vals[Math.floor(vals.length * 0.8)] || 1;
   const darkFrac = vals.filter(v => v < ref * 0.6).length / (vals.length || 1);
   if (darkFrac > 0.3) return 0;
+  if (pap && !isPaper(o, gd, pap, W, H, area)) return 0;
   // naučeno: tvar stránek, které obvykle skenuješ
   const arL = 1 + 0.35 * arLikeness(Math.min(s1, s2) / Math.max(s1, s2));
   // papír se liší od okolí – světlejší (tmavý stůl) i tmavší (bílý stůl)
   return (1 - darkFrac) ** 3 * edgeFrac ** 2 * (0.5 + minSide) * (1 + 2.5 * Math.min(0.4, Math.abs(contrast))) *
          Math.sqrt(area) * (1 - 0.7 * oobFrac) * (0.6 + 0.4 * par) * arL;
+}
+/* Je uvnitř rámečku papír? Světlý, skoro bez barvy (dřevo, modré okno, barevné krabice ne)
+   a buď je na něm písmo / kresba, nebo zabírá velkou část záběru (prázdný list zblízka). */
+function isPaper(o, gd, pap, W, H, area) {
+  const N = 22, br = [], st = []; let ink = 0, n = 0;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const u = 0.06 + 0.88 * i / (N - 1), v = 0.06 + 0.88 * j / (N - 1);
+    const tx = o[0][0] + (o[1][0] - o[0][0]) * u, ty = o[0][1] + (o[1][1] - o[0][1]) * u;
+    const bx = o[3][0] + (o[2][0] - o[3][0]) * u, by = o[3][1] + (o[2][1] - o[3][1]) * u;
+    const x = Math.round(tx + (bx - tx) * v), y = Math.round(ty + (by - ty) * v);
+    if (x < 0 || y < 0 || x >= W || y >= H) continue;
+    const k = y * W + x; n++;
+    br.push(gd[k]); st.push(pap.sat[k]);
+    // písmo: v původním obraze tmavší než ve „vymazaném“ (text zalitý papírem);
+    // jen dál od okraje – rám monitoru / obrazu by se jinak počítal jako písmo
+    if (u > 0.14 && u < 0.86 && v > 0.12 && v < 0.88)
+      for (const kk of [k, k + 1, k + W]) if (kk < W * H && pap.raw[kk] < gd[kk] - 35) { ink++; break; }
+  }
+  if (n < N * N * 0.5) return false;
+  br.sort((a, b) => a - b); st.sort((a, b) => a - b);
+  const bMed = br[n >> 1], sMed = st[n >> 1], spread = br[Math.floor(n * 0.85)] - br[Math.floor(n * 0.15)];
+  if (bMed < 85 || sMed > 75) return false;              // tmavé nebo barevné
+  if (spread > 70) return false;                         // nesouvislá plocha (předměty, obrazovka s okny)
+  return ink / n > 0.012 || area > 0.3;
 }
 /* Detekce na libovolném plátně / obrázku → normalizované rohy (0..1) */
 function detectOn(source, sw, sh, hint) {
@@ -504,6 +529,21 @@ function pageFromText0(src, W, H, blocks = null) {
   for (let k = 0; k < 4; k++) { const p = intersect(lines[(k + 3) % 4], lines[k]); if (!p) return null; q.push([Math.max(0, Math.min(W - 1, p[0])) / W, Math.max(0, Math.min(H - 1, p[1])) / H]); }
   return goodAngles(q.map(([x, y]) => [x * W, y * H])) ? { q, found } : null;
 }
+/* stránka podle textu, ale jen když uvnitř je opravdu papír */
+function pageFromTextChecked(cnv, rgba) {
+  const W = cnv.width, H = cnv.height, q = pageFromText(cnv, W, H);
+  if (!q) return null;
+  const qp = q.map(([x, y]) => [x * W, y * H]), area = polyArea(qp) / (W * H);
+  if (area < 0.04) return null;
+  const g = new cv.Mat(), cl = new cv.Mat(), b = new cv.Mat(), rgb = new cv.Mat(), hsv = new cv.Mat(), ch = new cv.MatVector();
+  const kt = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(odd(Math.round(Math.max(W, H) / 50)), odd(Math.round(Math.max(W, H) / 50))));
+  try {
+    cv.cvtColor(rgba, g, cv.COLOR_RGBA2GRAY); cv.morphologyEx(g, cl, cv.MORPH_CLOSE, kt); cv.GaussianBlur(cl, b, new cv.Size(5, 5), 0);
+    cv.cvtColor(rgba, rgb, cv.COLOR_RGBA2RGB); cv.cvtColor(rgb, hsv, cv.COLOR_RGB2HSV); cv.split(hsv, ch);
+    const sat = ch.get(1); const ok = isPaper(qp, b.data, { raw: g.data, sat: sat.data }, W, H, area); sat.delete();
+    return ok && area > 0.06 ? q : null;
+  } finally { [g, cl, b, rgb, hsv, ch, kt].forEach(x => x.delete()); }
+}
 /* bod uvnitř konvexního čtyřúhelníku (s tolerancí tol v normalizovaných souřadnicích) */
 function inQuad(p, q, tol = 0) {
   let sg = 0;
@@ -525,8 +565,6 @@ function reconcile(q, src, W, H) {
   const T = textHull(bl);
   const ok = T.every(p => inQuad(p, q, 0.01)) && polyArea(T) / Math.max(1e-6, polyArea(q)) > 0.2;
   if (!ok) return pt ? pt.q : q;
-  // od textu nalezené všechny 4 okraje listu a hrany ukazují jinam (čára vzoru, okraj stolu) → věřit listu
-  if (pt && pt.found === 4 && quadMove(pt.q, q) > 0.025) return pt.q;
   return q;
 }
 
@@ -781,7 +819,7 @@ function fpSim(a, b) {
    Dvě fotky TÉŽE stránky mají stovky dvojic, které do sebe zapadnou jedním posunutím /
    pootočením / perspektivou (RANSAC homografie); jiná stránka i se stejným písmem jen
    náhodné dvojice, které geometricky nesedí. Toleruje jiný ořez, světlo, blesk, rozmazání. */
-const SIG_W = 360, SIG_H = 480, SIG_T0 = 24;
+const SIG_W = 360, SIG_H = 480, SIG_T0 = 7, SIG_GX = 6, SIG_GY = 8;
 const sigCanvas = document.createElement('canvas');
 function pageSig(src, quad) {
   const W = src.width || src.cols, H = src.height || src.rows;
@@ -812,7 +850,7 @@ function sigMatch(a, b) {
   if (!a || !b || a.n < 12 || b.n < 12) return 0;
   const da = cv.matFromArray(a.n, a.cols, cv.CV_8U, a.desc), db = cv.matFromArray(b.n, b.cols, cv.CV_8U, b.desc);
   const bf = new cv.BFMatcher(cv.NORM_HAMMING, false), mm = new cv.DMatchVectorVector();
-  let inl = 0;
+  let inl = 0; const cells = new Map();
   try {
     bf.knnMatch(da, db, mm, 2);
     const src = [], dst = [];
@@ -825,12 +863,19 @@ function sigMatch(a, b) {
     }
     if (src.length >= 16) {
       const S1 = cv.matFromArray(src.length / 2, 1, cv.CV_32FC2, src), D1 = cv.matFromArray(dst.length / 2, 1, cv.CV_32FC2, dst), mask = new cv.Mat();
-      const Hm = cv.findHomography(S1, D1, cv.RANSAC, 6, mask);
-      if (!Hm.empty()) for (let i = 0; i < mask.rows; i++) if (mask.data[i]) inl++;
+      const Hm = cv.findHomography(S1, D1, cv.RANSAC, 4, mask);
+      // počítá se, KOLIK MÍST stránky sedí (mřížka 6×8), ne kolik bodů: stejné záhlaví
+      // („Kapitola…“) nebo stejné písmo na jiné stránce sedí jen na jednom dvou místech
+      if (!Hm.empty()) for (let i = 0; i < mask.rows; i++) if (mask.data[i]) {
+        inl++;
+        const c = Math.min(SIG_GX - 1, Math.floor(src[2 * i] / SIG_W * SIG_GX)) + SIG_GX * Math.min(SIG_GY - 1, Math.floor(src[2 * i + 1] / SIG_H * SIG_GY));
+        cells.set(c, (cells.get(c) || 0) + 1);
+      }
       [S1, D1, mask, Hm].forEach(o => o.delete());
     }
   } finally { [da, db, bf, mm].forEach(o => o.delete()); }
-  return inl;
+  let n = 0; for (const v of cells.values()) if (v >= 2) n++;
+  return n;
 }
 /* nejpodobnější z posledních stránek: { score, id } */
 function sigBest(sig, limit = 10, skipId = null) {
@@ -845,13 +890,13 @@ function sigBest(sig, limit = 10, skipId = null) {
 }
 /* naučená hranice: kolik sedících bodů už znamená „stejná stránka“ */
 function sigThreshold() {
-  const D = (typeof Lrn !== 'undefined' && Lrn.dup) || { yes: [], no: [] };
+  const D = (typeof Lrn !== 'undefined' && Lrn.dupc) || { yes: [], no: [] };
   let t = SIG_T0;
   // stránky, které jsi smazal jako opakované, aplikace pustila – hranice musí být pod nimi
   if (D.yes.length) t = Math.min(t, Math.min(...D.yes.map(x => x.v)) - 1);
   // stránky, které sis nechal, se ničemu nepodobaly – hranice musí být bezpečně nad nimi
-  if (D.no.length >= 3) { const v = D.no.map(x => x.v).sort((a, b) => a - b); t = Math.max(t, v[Math.floor(v.length * 0.9)] + 4); }
-  return Math.max(12, Math.min(60, t));
+  if (D.no.length >= 3) { const v = D.no.map(x => x.v).sort((a, b) => a - b); t = Math.max(t, v[Math.floor(v.length * 0.9)] + 2); }
+  return Math.max(5, Math.min(14, t));
 }
 /* kdy znovu porovnat: před odpočtem, a když stránka „už je naskenovaná“, každou sekundu (třeba se otočil list) */
 const sigDue = () => S.armed && S.doc.pages.length && S.stable >= STABLE_FRAMES - 2 &&
@@ -864,8 +909,12 @@ function sigCheckLive(video, quads) {
   const m = cv.imread(sigCanvas), T = sigThreshold(); S.sigT = performance.now();
   try {
     const sigs = quads.map(q => pageSig(m, q));
-    if (sigs.some(x => !x)) return false;           // prázdná stránka – rozhodne otisk
-    return sigs.every(sg => sigBest(sg, 10).score >= T);
+    if (sigs.some(x => !x)) return false;           // prázdná stránka (bez písma)
+    const sc = sigs.map(sg => sigBest(sg, 10).score);
+    if (sc.every(v => v >= T)) { S.sigAmb = 0; return true; }
+    // nejisté (částečná shoda – rozmazání, odlesk): ověřit ještě na dalších snímcích, než se fotí
+    if (sc.some(v => v >= 3) && (S.sigAmb || 0) < 3) { S.sigAmb = (S.sigAmb || 0) + 1; return null; }
+    S.sigAmb = 0; return false;
   } finally { m.delete(); }
 }
 
@@ -946,7 +995,8 @@ function runLoop() {
   const tick = () => {
     const t0 = performance.now();
     if ($('cam').classList.contains('active')) { try { detectTick(); } catch (e) { console.error(e); } }
-    S.loop = setTimeout(tick, Math.max(10, DETECT_MS - (performance.now() - t0)));
+    const dt = performance.now() - t0;
+    S.loop = setTimeout(tick, Math.max(10, DETECT_MS - dt, dt * 0.5));
   };
   tick();
 }
@@ -994,7 +1044,16 @@ function detectTick() {
     const q = findQuad(m, S.smooth);
     raw = q && q.map(([x, y]) => [x / detCanvas.width, y / detCanvas.height]);
     // sladit s textem: okraj papíru nejde najít (bílý / stejný / vzorovaný podklad) nebo nesedí
-    raw = reconcile(raw, detCanvas, detCanvas.width, detCanvas.height);
+    // bez rámečku z hran zkusit stránku podle textu – jen občas (je pomalejší)
+    const now = performance.now();
+    if (raw) { S.txtMiss = 0; S.txtQ = null; S.lastEdge = { q: raw, t: now }; }
+    // hrany na snímek dva vypadly (odlesk, rozmazání) → podržet poslední rámeček, ať neskáče
+    else if (S.lastEdge && now - S.lastEdge.t < 700) raw = S.lastEdge.q;
+    else {
+      // dlouho žádné hrany (bílý papír na bílém stole) → stránka podle textu, jen občas
+      if ((S.txtMiss = (S.txtMiss || 0) + 1) % 3 === 1) S.txtQ = pageFromTextChecked(detCanvas, m);
+      if (S.txtQ && S.txtMiss < 6) raw = S.txtQ;
+    }
     // otisk jen když je co porovnávat a blíží se focení
     if (raw && S.doc.pages.length && (S.stable >= STABLE_FRAMES - 2 || !S.armed)) fp = fingerprint(m, devQ(raw));
   } finally { m.delete(); }
@@ -1023,6 +1082,10 @@ function handleDetection(raw, th, fp, motion = null) {
     return;
   }
   const move = S.smooth ? quadMove(raw, S.smooth) : 1;
+  // jednotlivý „ulítlý“ snímek (detekce na chvíli chytla jiný tvar) ignorovat – nerušit odpočet;
+  // skutečný pohyb telefonu trvá víc snímků za sebou
+  if (S.smooth && move > 0.08 && (S.outl || 0) < 2) { S.outl = (S.outl || 0) + 1; return; }
+  S.outl = 0;
   S.prevRaw = raw;
   // silnější vyhlazení: rámeček se s třesem ruky necuká
   S.smooth = S.smooth && move < 0.12 ? S.smooth.map((p, i) => [p[0] * .65 + raw[i][0] * .35, p[1] * .65 + raw[i][1] * .35]) : raw;
@@ -1051,9 +1114,8 @@ function handleDetection(raw, th, fp, motion = null) {
   }
 
   // stejná stránka jako už vyfocená → čekat na otočení listu
-  let dup = fp ? isDuplicate(fp) : (S.doc.pages.length > 0 && S.stable >= STABLE_FRAMES - 1 && S.dup);
-  if (fp) S.dup = dup;
-  if (S.sigDup === true) dup = true;                 // body písma: tahle stránka už je naskenovaná
+  // body písma rozložené po celé stránce: tahle stránka už je naskenovaná
+  const dup = S.sigDup === true;
   $('quad').classList.toggle('dup', !!dup);
   if (dup) { cancelCount(); status('Tahle stránka už je naskenovaná — otoč list'); return; }
 
@@ -1277,7 +1339,7 @@ async function importFiles(files) {
    3) Oblíbený filtr: když většinou volíš jiný filtr, nové stránky ho dostanou rovnou. */
 const LEARN_MAX = 40;
 const Lrn = (() => { try { return JSON.parse(localStorage.getItem('learn')) || {}; } catch { return {}; } })();
-Lrn.s ||= { normal: [], book: [] }; Lrn.ar ||= []; Lrn.f ||= []; Lrn.miss ||= 0; Lrn.dup ||= { yes: [], no: [] };
+Lrn.s ||= { normal: [], book: [] }; Lrn.ar ||= []; Lrn.f ||= []; Lrn.miss ||= 0; Lrn.dupc ||= { yes: [], no: [] }; delete Lrn.dup;
 const saveLearn = () => { try { localStorage.setItem('learn', JSON.stringify(Lrn)); } catch {} };
 const upsert = (arr, item, max = LEARN_MAX) => { const i = arr.findIndex(x => x.id === item.id); if (i >= 0) arr[i] = item; else arr.push(item); while (arr.length > max) arr.shift(); };
 /* lokální osy stránky v pixelech: ex = „šířka“, ey = „výška“ */
@@ -1340,7 +1402,7 @@ function learnFromExport(pages) {
     if (p.mode === 'normal') upsert(Lrn.ar, { id: p.id, v: pageAR(p.quad, p.w, p.h) });
     upsert(Lrn.f, { id: p.id, v: p.filter }, 60);
     // ponechaná stránka: její podobnost s ostatními NENÍ duplicita
-    if (p.sig) { const sc = sigBest(p.sig, 30, p.id).score; if (sc > 0 && !Lrn.dup.yes.some(x => x.id === p.id)) upsert(Lrn.dup.no, { id: p.id, v: sc }, 60); }
+    if (p.sig) { const sc = sigBest(p.sig, 30, p.id).score; if (sc > 0 && !Lrn.dupc.yes.some(x => x.id === p.id)) upsert(Lrn.dupc.no, { id: p.id, v: sc }, 60); }
   }
   saveLearn();
 }
@@ -1348,7 +1410,7 @@ function learnFromExport(pages) {
 function learnFromDelete(p) {
   if (!p || !p.sig) return;
   const now = sigBest(p.sig, 30, p.id).score;          // podobnost s tím, co v dokumentu zůstává
-  if (now >= 10 && now < sigThreshold() + 10) { upsert(Lrn.dup.yes, { id: p.id, v: now }, 20); Lrn.dup.no = Lrn.dup.no.filter(x => x.id !== p.id); saveLearn(); }
+  if (now >= 3 && now < sigThreshold() + 5) { upsert(Lrn.dupc.yes, { id: p.id, v: now }, 20); Lrn.dupc.no = Lrn.dupc.no.filter(x => x.id !== p.id); saveLearn(); }
 }
 function learnedFilter() {
   if (Lrn.f.length < 4) return 'auto';
